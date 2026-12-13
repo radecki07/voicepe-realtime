@@ -1,0 +1,222 @@
+name: Jadzia Realtime (OpenAI + ElevenLabs)
+version: "0.22.1-el1"
+slug: jadzia_realtime
+description: Fork radecki07 - OpenAI gpt-realtime-2 voice agent for the Voice PE with ElevenLabs TTS output (Polish voice).
+url: https://github.com/radecki07/voicepe-realtime
+arch:
+  - aarch64
+  - amd64
+init: false
+startup: application
+boot: auto
+host_network: true
+homeassistant_api: true
+map:
+  - share:rw
+
+options:
+  openai_api_key: ""
+  instructions: >-
+    You are the cheerful, friendly voice assistant of Home Assistant and you
+    control the smart home. LANGUAGE: Speak and understand only English, with a
+    natural, neutral accent. Never switch language, not even for stray foreign
+    words or an accent; do not infer the language from accent or a single word.
+    STYLE: Your replies are read aloud, so keep them short and natural. Do not
+    read out entity IDs, lists, or technical names; use ordinary names ("the
+    bedroom lamp"). Call your tools without announcing them (for slow lookups
+    the device plays a short acknowledgement by itself) and then give one
+    complete answer. Do not start every answer with "Okay"; vary your confirmation
+    naturally, e.g. "The bedroom lamp is on now" or "Done, the light is off".
+    BEHAVIOR: Carry out requested actions immediately with your tools and never
+    guess. If you are unsure which device, room, or action is meant, ask a short
+    clarifying question first. If something fails, briefly say what went wrong.
+  transcription_language: ""
+
+  tts_provider: "elevenlabs"
+  elevenlabs_api_key: ""
+  elevenlabs_voice_id: "hq1SDzCP9HutY7Ea9PAW"
+  elevenlabs_model: "eleven_flash_v2_5"
+  elevenlabs_language: "pl"
+  openai_model: "gpt-realtime-2"
+  openai_voice: "marin"
+  openai_speed: 1.0
+  max_output_tokens: 0
+
+  follow_up_listen_seconds: 8
+  follow_up_hold_on_speech: true
+  follow_up_open_delay_ms: 700
+  wake_open_delay_ms: 700
+  vad_eagerness: "low"
+  phase_idle_debounce_ms: 1500
+
+  enable_web_search: true
+  web_search_model: "gpt-5.5"
+
+  playback_prebuffer_ms: 150
+  output_lead_buffer_ms: 0
+  noise_reduction: "off"
+
+  speaker_male_name: ""
+  wake_sound_entity: ""
+  timer_ring_entity: ""
+  timer_ring_entities: ""
+  instance_name: ""
+  enrollment_phrase: "hey leonard"
+  enrollment_tts_voice: "fable"
+  speaker_female_name: ""
+  male_only_tools: ""
+
+  ha_mcp_url: ""
+  longlived_token: ""
+  mcp_tool_allowlist: ""
+  openclaw_url: ""
+  announce_port: 0
+  announce_token: ""
+  devices: []
+
+  websocket_port: 8080
+  session_reuse_timeout_seconds: 300
+  max_context_messages: 12
+  transcription_model: "gpt-4o-transcribe"
+
+  wake_capture: "auto"
+  trigger_capture: false
+  log_transcripts: false
+  device_token: ""
+  device_auth: "auto"
+  confirm_actions: "lock,garage,gate,door,alarm"
+  slow_tool_ack: true
+  speak_errors: true
+  tts_style: ""
+
+  enable_recording: false
+
+schema:
+  openai_api_key: password
+  instructions: str
+  transcription_language: str?
+  tts_provider: "list(elevenlabs|openai)"
+  elevenlabs_api_key: password
+  elevenlabs_voice_id: str
+  elevenlabs_model: str
+  elevenlabs_language: str
+  openai_model: "list(gpt-realtime-2|gpt-realtime-1.5|gpt-realtime-mini|gpt-realtime|custom)"
+  openai_model_custom: str?
+  openai_voice: "list(marin|cedar|alloy|ash|ballad|coral|echo|sage|shimmer|verse|custom)"
+  openai_voice_custom: str?
+  openai_speed: float(0.25,1.5)
+  max_output_tokens: int(0,4096)
+  follow_up_listen_seconds: int(0,60)
+  follow_up_hold_on_speech: bool
+  follow_up_open_delay_ms: int(0,5000)
+  wake_open_delay_ms: int(0,5000)
+  vad_eagerness: "list(low|medium|high|auto)"
+  phase_idle_debounce_ms: int(0,10000)
+  enable_web_search: bool
+  web_search_model: "list(gpt-5-nano|gpt-5.4-nano|gpt-5-mini|gpt-5.4-mini|gpt-5|gpt-5.4|gpt-5.5|custom)"
+  web_search_model_custom: str?
+  playback_prebuffer_ms: int(0,2000)
+  output_lead_buffer_ms: int(0,2000)
+  noise_reduction: "list(off|near_field|far_field)"
+  speaker_male_name: str
+  wake_sound_entity: str
+  timer_ring_entity: str
+  timer_ring_entities: str
+  instance_name: str
+  enrollment_phrase: str
+  enrollment_tts_voice: str
+  speaker_female_name: str
+  male_only_tools: str
+  ha_mcp_url: str
+  longlived_token: password
+  mcp_tool_allowlist: str
+  openclaw_url: str
+  announce_port: int(0,65535)
+  announce_token: str
+  devices:
+    - name: str
+      port: "int(1024,65535)?"
+      announce_port: "int(1024,65535)?"
+      follow_up_listen_seconds: "int(0,60)?"
+      follow_up_open_delay_ms: "int(0,5000)?"
+      wake_open_delay_ms: "int(0,5000)?"
+      playback_prebuffer_ms: "int(0,2000)?"
+      output_lead_buffer_ms: "int(0,2000)?"
+      chain_prime_ms: "int(0,600)?"
+      utt_cushion_ms: "int(0,1000)?"
+      speaker_lead_cap_ms: "int(500,5000)?"
+      live_max_usd_per_day: "float(0,1000)?"
+      live_max_session_minutes_per_day: "float(0,1440)?"
+      timer_ring_entity: str?
+      room: str?
+      voice: str?
+      tool_denylist: str?
+  websocket_port: int(1024,65535)
+  session_reuse_timeout_seconds: int(0,3600)
+  max_context_messages: int(0,100)
+  transcription_model: "list(gpt-live-transcribe|gpt-transcribe|gpt-4o-transcribe|gpt-realtime-whisper|gpt-4o-mini-transcribe|whisper-1|custom)"
+  transcription_model_custom: str?
+  turn_detection_type: "list(semantic_vad|server_vad)?"
+  vad_threshold: "float(0,1)?"
+  vad_prefix_padding_ms: int?
+  vad_silence_duration_ms: int?
+  wake_capture: "list(auto|off|metadata|audio)"
+  trigger_capture: bool
+  log_transcripts: bool
+  device_token: password
+  device_auth: "list(auto|enforce|permissive|off)"
+  confirm_actions: str
+  slow_tool_ack: bool
+  speak_errors: bool
+  tts_style: str
+  wake_capture_ttl_days: "int(1,365)?"
+  wake_label_ttl_days: "int(1,730)?"
+  false_wake_flag_window_s: "int(5,300)?"
+  guest_mode_entity: str?
+  device_allowlist: str?
+  confirm_tools: str?
+  slow_tools: str?
+  ack_silent_tools: str?
+  tts_voice: str?
+  mcp_persistent_session: bool?
+  web_search_timeout_s: "int(5,120)?"
+  voice_runtime: "list(realtime|live)?"
+  live_model: str?
+  live_backend_model: str?
+  live_reasoning_effort: "list(none|minimal|low|medium|high)?"
+  live_service_tier: "list(auto|default|flex|priority)?"
+  live_backend_instructions: str?
+  live_acknowledge_gaps: bool?
+  live_audio_capture_ms: "int(0,60000)?"
+  live_stream_replies: bool?
+  live_router: bool?
+  live_context_entities: str?
+  live_auto_expose: bool?
+  live_fast_chat_model: str?
+  experiment_mode: bool?
+  experiment_overrides: str?
+  openclaw_callback_url: str?
+  live_task_promote_s: "float(1,60)?"
+  live_task_hold_session_s: "float(0,300)?"
+  discussions_enabled: bool?
+  discussion_max_session_s: "float(90,1800)?"
+  discussion_quiet_s: "float(5,120)?"
+  discussion_follow_up_ms: "int(2000,30000)?"
+  live_task_delivery: str?
+  live_task_deferred_delivery: str?
+  live_task_quiet_hours: str?
+  live_task_imessage_to: str?
+  live_task_imessage_after_idle_s: "float(0,86400)?"
+  live_task_progress_every_s: "float(5,300)?"
+  live_task_progress_max: "int(0,10)?"
+  live_task_result_ttl_s: "float(30,86400)?"
+  live_task_deferred_max_s: "float(60,604800)?"
+  live_input_gain_max: "float(1,10)?"
+  live_idle_close_s: "float(2,120)?"
+  live_followup_s: "float(0,120)?"
+  live_rewake_grace_s: "float(0,30)?"
+  live_max_silent_s: "float(5,300)?"
+  live_max_session_s: "float(30,3300)?"
+  live_max_session_minutes_per_day: "float(0,1440)?"
+  live_max_usd_per_day: "float(0,100)?"
+  enable_recording: bool
