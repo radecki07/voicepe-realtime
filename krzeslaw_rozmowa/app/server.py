@@ -71,7 +71,7 @@ PREFIKS_STT = (
     "(Tekst z automatycznego rozpoznawania mowy - bywa przekrecony. Gdy cos brzmi bez sensu, odczytaj to, co "
     "rozmowca najpewniej powiedzial, po podobnym brzmieniu i kontekscie; slowa domowe: Krzeslaw (bywa Krzysztof), "
     "Krystyna, Erwan, Jadzia, Radek, Irmina, Leo/Leonard, Teo/Teodor, choinka, brama, podlewanie, nawilzacz, "
-    "wentylacja, pompa ciepla, fotowoltaika, Sobieszewo. Gdy sensu nie da sie odczytac, popros krotko o powtorzenie.) "
+    "wentylacja, pompa ciepla, fotowoltaika, Sobieszewo. Gdy sensu nie da sie odczytac, popros krotko o powtorzenie. Glos ma zyc: dynamike i emocje dobieraj do tresci tagami audio z persony, smielej niz w komunikatach - takze w krotkich odpowiedziach.) "
 )
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
 KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.35))
@@ -157,6 +157,17 @@ def sciszaj(pcm: bytes, g0: float, g1: float, rampa: int = 480) -> bytes:
         g = g0 + (g1 - g0) * i / r if i < r else g1
         a[i] = int(v * g)
     return a.tobytes()
+
+
+GLOS_DOMYSLNY = {"stability": 0.5, "similarity_boost": 0.75, "style": 0.9, "use_speaker_boost": True, "speed": 1.0}
+
+
+def ustawienia_glosu() -> dict:
+    try:
+        with open(KRZ_CFG) as f:
+            return {**GLOS_DOMYSLNY, **(json.load(f).get("rozmowa_voice_settings") or {})}
+    except Exception:  # noqa: BLE001
+        return dict(GLOS_DOMYSLNY)
 
 
 def wzmocnienie_db() -> float:
@@ -683,7 +694,9 @@ class Urzadzenie:
 
     async def synteza(self, tekst: str, t1: float):
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE}/stream?output_format=pcm_24000"
-        body = {"text": tekst, "model_id": TTS_MODEL, "language_code": "pl"}
+        # 0.1.23: te same ustawienia glosu co odprawy (tts_elevenlabs.py) - wczesniej szly domyslne glosu,
+        # stad monotonnie; nadpisanie bez wdrozenia: krzeslaw_config.json -> rozmowa_voice_settings
+        body = {"text": tekst, "model_id": TTS_MODEL, "language_code": "pl", "voice_settings": ustawienia_glosu()}
         pierwszy = True
         db = wzmocnienie_db()
         reszta = b""
