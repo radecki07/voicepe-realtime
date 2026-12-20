@@ -46,7 +46,7 @@ TTS_MODEL = O.get("tts_model", "eleven_v4_turbo")
 STT_MODEL = O.get("stt_model", "scribe_v2_realtime")
 STT_SILENCE = float(O.get("stt_silence_s", 0.6))
 PARTIAL_DOMKNIJ_S = float(O.get("partial_domknij_s", 1.4))
-AUDIO_LEAD_S = float(O.get("audio_lead_s", 0.5))
+AUDIO_LEAD_S = float(O.get("audio_lead_s", 0.3))
 # 2026-12-20: firmware va_client (ReSpeaker) daje realnie 8 kHz (co druga probka) przy etykiecie 16 kHz -
 # zmierzone: F0 ~258 Hz, Scribe na 16k: "[przyspieszone rozmowy]", na 8k: poprawny tekst.
 MIC_RATE = int(O.get("mic_sample_rate", 8000))
@@ -70,7 +70,11 @@ NIEDOKONCZONE = set(
     "który która które którego jak gdzie kiedy czyli albo lub potem jeszcze też mi mnie "
     "sprawdź powiedz zrób włącz wyłącz ustaw jest są może żeby aby niż jaki jaka jakie".split()
 )
-WYPELNIACZE = set("yy yyy eee ee em mmm hmm no aha".split())
+WYPELNIACZE = set("yy yyy eee ee em mmm hmm mhm yhm uhm no aha".split())
+# 0.1.17: przyciszanie jak w trybie rozmowy Claude - glos uzytkownika w trakcie mowy Krzeslawa
+# sciasza go o DUCK_DB; wraca do pelnej glosnosci po DUCK_HOLD_S ciszy, pelne wejscie w slowo = stop
+DUCK_DB = float(O.get("duck_db", -12.0))
+DUCK_HOLD_S = float(O.get("duck_hold_s", 1.2))
 STOPY = set("stop czekaj cisza przestań dość wystarczy krzesław".split())
 
 
@@ -125,6 +129,19 @@ def oczysc(tekst: str) -> str:
 KRZ_CFG = O.get("krzeslaw_config", "/homeassistant/scripts_python/krzeslaw_config.json")
 KLIP_BAZA_DB = float(O.get("klipy_baza_db", 9.5))  # klipy zachety nagrane juz z tym wzmocnieniem
 _LIM = 0.891  # -1 dBFS, jak alimiter w krzeslaw_tts/glosnosc.py
+
+
+def sciszaj(pcm: bytes, g0: float, g1: float) -> bytes:
+    """Mnozy probki przez wzmocnienie, z rampa 20 ms od g0 do g1 (bez trzaskow)."""
+    import array
+
+    a = array.array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    r = min(len(a), 480) or 1
+    for i, v in enumerate(a):
+        g = g0 + (g1 - g0) * i / r if i < r else g1
+        a[i] = int(v * g)
+    return a.tobytes()
 
 
 def wzmocnienie_db() -> float:
@@ -258,6 +275,8 @@ class Urzadzenie:
         self.echo_do = 0.0
         self.koniec_ts = 0.0
         self.po_wybudzeniu = False  # pierwsza tura po slowie wybudzenia nie jest filtrowana
+        self.przycisz_do = 0.0  # 0.1.17: do kiedy Krzeslaw gra przyciszony
+        self.g_akt = 1.0
         self.po_klipie = False  # wycinanie tekstu zachety tylko w pierwszej wypowiedzi po wybudzeniu
 
     def ten_sam(self, tekst: str) -> bool:
@@ -358,6 +377,10 @@ class Urzadzenie:
                 teraz = time.monotonic()
             self.gra_do = max(self.gra_do, teraz) + len(ramka) / 48000
             self.echo_do = self.gra_do + 2.0
+            cel = 10 ** (DUCK_DB / 20) if teraz < self.przycisz_do else 1.0
+            if cel != 1.0 or self.g_akt != 1.0:
+                ramka = sciszaj(ramka, self.g_akt, cel)
+            self.g_akt = cel
             async with self.wyslij_lock:
                 if self.ws.closed:
                     return
@@ -489,6 +512,10 @@ class Urzadzenie:
         if self.mowi:
             # Krzeslaw mowi - prawdziwe wejscie w slowo: milknie od razu, wypowiedz idzie jako nowa tura
             nowe = self.reszta(tekst)
+            if nowe.strip(" .,!?-") and not self.to_echo(nowe):
+                if time.monotonic() >= self.przycisz_do:
+                    log.info("%s: ktos mowi - przyciszam (%s)", self.nazwa, nowe[:40])
+                self.przycisz_do = time.monotonic() + DUCK_HOLD_S
             if len(nowe) < BARGE_MIN_CHARS and not wymus:
                 return
             if self.to_echo(nowe) or len(_norm(nowe).split()) < 2 and not any(
@@ -501,6 +528,7 @@ class Urzadzenie:
             self.odp_task = None
             self.mowi = False
             self.gra_do = 0.0
+            self.przycisz_do = 0.0
             self.kolejka = ""
             await self.faza_("listening")  # firmware na 'listening' czysci bufor glosnika
             return
@@ -593,6 +621,7 @@ class Urzadzenie:
                 if pierwszy:
                     pierwszy = False
                     self.mowi = True
+                    self.przycisz_do, self.g_akt = 0.0, 1.0
                     await self.faza_("replying")
                     log.info("%s: pierwszy dzwiek po %.2f s od agenta", self.nazwa, time.monotonic() - t1)
                 await self.audio(wzmocnij(dane[:n], db))
