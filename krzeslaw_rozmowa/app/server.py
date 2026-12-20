@@ -377,6 +377,9 @@ class Urzadzenie:
                 return
             log.info("%s: wejscie w slowo (%s)", self.nazwa, tekst[:40])
             self.odp_task.cancel()
+            # 0.1.11: odp_task=None od razu, zeby pilnuj_partiala() objal juz ten partial
+            # (cancel() konczy task dopiero w nastepnej iteracji petli)
+            self.odp_task = None
             self.mowi = False
             self.gra_do = 0.0
             await self.faza_("listening")  # firmware na 'listening' czysci bufor glosnika
@@ -459,8 +462,12 @@ class Urzadzenie:
         # wybudzenia); echo klipu tlumi AEC XVF3800, a tekst klipu wycina usun_klip().
         await self.audio(pcm)
 
-    async def przerwij(self, seq=None):
-        self.anuluj_pilnowanie()
+    async def przerwij(self, seq=None, nowa_sesja: bool = False):
+        # 0.1.11: przerwanie z urzadzenia (wejscie w slowo) NIE kasuje pilnowania partiala -
+        # to wlasnie wypowiedz uzytkownika, na ktora trzeba odpowiedziec. Kasujemy tylko przy
+        # nowym wybudzeniu / rozlaczeniu.
+        if nowa_sesja:
+            self.anuluj_pilnowanie()
         self.gra_do = 0.0
         if self.odp_task and not self.odp_task.done():
             self.odp_task.cancel()
@@ -499,18 +506,19 @@ async def ws_urzadzenia(request: web.Request):
                     }
                 )
             elif typ == "wake":
-                await u.przerwij()
+                await u.przerwij(nowa_sesja=True)
                 if u.stt is None or u.stt.closed:
                     u.bufor = []
                 asyncio.create_task(u.stt_otworz())
                 asyncio.create_task(u.klip_wybudzenia())
                 await u.tekst({"type": "ack"})
             elif typ == "interrupt":
+                log.info("%s: urzadzenie: interrupt (%s)", nazwa, d.get("reason", "?"))
                 await u.przerwij(d.get("seq"))
             elif typ == "flush":
-                pass
+                log.info("%s: urzadzenie: flush", nazwa)
     finally:
-        await u.przerwij()
+        await u.przerwij(nowa_sesja=True)
         await u.stt_zamknij()
         log.info("%s: rozlaczono", nazwa)
     return ws
