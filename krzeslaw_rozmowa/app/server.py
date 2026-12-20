@@ -530,8 +530,13 @@ class Urzadzenie:
                 asyncio.create_task(self.stt_otworz())  # STT zamkniete przez ElevenLabs - otworz ponownie
             return
         self.d_ramki += 1
-        if len(self.nagranie) < MIC_RATE * 2 * 60:
-            self.nagranie += pcm
+        # 0.1.29: zapis calej sesji w kawalkach po 60 s (diagnostyka echa), nazwa pliku = poczatek kawalka
+        if not self.nagranie:
+            self.nagranie_od = time.time()
+        self.nagranie += pcm
+        if len(self.nagranie) >= MIC_RATE * 2 * 60:
+            zapisz_nagranie(bytes(self.nagranie), "", self.nagranie_od)
+            self.nagranie = bytearray()
         if self.d_ramki % 5 == 0:  # co 5. ramka do RMS, zeby nie mielic CPU
             import array
 
@@ -589,7 +594,7 @@ class Urzadzenie:
                 "%s: STT zamkniete (ramek %d, mikrofon %.1f dBFS, partiali %d, ostatni: %s)",
                 self.nazwa, self.d_ramki, dbfs, self.d_partiale, self.d_ostatni[:60],
             )
-            zapisz_nagranie(bytes(self.nagranie), self.d_ostatni)
+            zapisz_nagranie(bytes(self.nagranie), self.d_ostatni, getattr(self, "nagranie_od", time.time()))
             self.nagranie = bytearray()
             self.d_ramki = self.d_partiale = self.d_probki = 0
             self.d_suma2 = 0.0
@@ -697,7 +702,7 @@ class Urzadzenie:
             mowa = (((wynik.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
             dalej = bool(wynik.get("continue_conversation"))
             t1 = time.monotonic()
-            log.info("%s: agent %.2f s: %s", self.nazwa, t1 - t0, mowa[:120])
+            log.info("%s: agent %.2f s: %s", self.nazwa, t1 - t0, mowa)
             if "[cisza]" in mowa.lower() or _norm(mowa) in ("", "cisza"):
                 log.info("%s: nie do mnie - milcze i koncze rozmowe", self.nazwa)
                 await self.faza_("idle", followup=False)
@@ -761,6 +766,7 @@ class Urzadzenie:
                     await self.faza_("replying")
                     log.info("%s: pierwszy dzwiek po %.2f s od agenta", self.nazwa, time.monotonic() - t1)
                 await self.audio(wzmocnij(dane[:n], db))
+        log.info("%s: mowie do +%.1f s: %s", self.nazwa, max(0.0, self.gra_do - time.monotonic()), tekst)
 
     async def klip_wybudzenia(self):
         if not KLIPY:
@@ -863,7 +869,7 @@ async def zaladuj_klipy():
 NAGRANIA_DIR = "/share/krzeslaw_rozmowa"
 
 
-def zapisz_nagranie(pcm: bytes, tekst: str):
+def zapisz_nagranie(pcm: bytes, tekst: str, od: float | None = None):
     if len(pcm) < 16000:
         return
     try:
@@ -871,7 +877,7 @@ def zapisz_nagranie(pcm: bytes, tekst: str):
         import wave
 
         os.makedirs(NAGRANIA_DIR, exist_ok=True)
-        nazwa = time.strftime("%Y%m%d_%H%M%S")
+        nazwa = time.strftime("%Y%m%d_%H%M%S", time.localtime(od or time.time()))
         with wave.open(f"{NAGRANIA_DIR}/{nazwa}.wav", "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
@@ -879,7 +885,7 @@ def zapisz_nagranie(pcm: bytes, tekst: str):
             w.writeframes(pcm)
         with open(f"{NAGRANIA_DIR}/{nazwa}.txt", "w") as f:
             f.write(tekst)
-        stare = sorted(glob.glob(f"{NAGRANIA_DIR}/*.wav"))[:-10]
+        stare = sorted(glob.glob(f"{NAGRANIA_DIR}/*.wav"))[:-60]
         for x in stare:
             for e in (x, x[:-4] + ".txt"):
                 try:
