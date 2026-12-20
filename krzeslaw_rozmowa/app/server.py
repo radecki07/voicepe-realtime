@@ -308,7 +308,10 @@ class Urzadzenie:
     async def tekst(self, d: dict):
         async with self.wyslij_lock:
             if not self.ws.closed:
-                await self.ws.send_str(json.dumps(d))
+                # 0.1.14: zwarty JSON - firmware va_client szuka ciagow typu "value":"idle" bez spacji;
+                # json.dumps() domyslnie daje '"value": "idle"' i urzadzenie ignorowalo fazy, ack i hello
+                # (stad m.in. watchdog no_speech ucinajacy mikrofon po 12 s od wybudzenia)
+                await self.ws.send_str(json.dumps(d, separators=(",", ":"), ensure_ascii=False))
 
     async def faza_(self, wartosc: str, **extra):
         self.faza = wartosc
@@ -518,7 +521,8 @@ class Urzadzenie:
                 zostalo = self.gra_do - time.monotonic()
                 if zostalo > 0:
                     await asyncio.sleep(zostalo + 0.15)
-            await self.faza_("idle", followup=dalej)
+            # rozmowa ciagla: po kazdej odpowiedzi mikrofon zostaje otwarty (okno follow_up_ms)
+            await self.faza_("idle", followup=True)
             if not dalej:
                 self.conv_ts = time.monotonic()  # kontekst zostaje na nastepne wybudzenie
         except asyncio.CancelledError:
