@@ -216,6 +216,20 @@ class Urzadzenie:
         # domkniecie wypowiedzi po stabilnym partialu (VAD nie zamyka przy halasie tla)
         self.partial_txt = ""
         self.partial_task = None
+        # 0.1.12: biezaca tura - zeby nie przerywac samego siebie powtorzonym partialem/commitem
+        # i zeby dopowiedzenie (zanim Krzeslaw zaczal mowic) laczylo sie z poprzednim zdaniem
+        self.biezacy = ""  # tekst segmentu STT, na ktory teraz odpowiadamy
+        self.prefiks = ""  # dopowiedzenie doklejone z przerwanej tury
+        self.kontynuacja = ""  # do doklejenia przed nastepna wypowiedzia
+        self.koniec_ts = 0.0
+        self.po_klipie = False  # wycinanie tekstu zachety tylko w pierwszej wypowiedzi po wybudzeniu
+
+    def ten_sam(self, tekst: str) -> bool:
+        aktywna = self.odp_task is not None and not self.odp_task.done()
+        if not aktywna and time.monotonic() - self.koniec_ts > 6:
+            return False  # po 6 s od konca tury to nowe pytanie, nawet jesli takie samo
+        n, b = _norm(tekst), _norm(self.biezacy)
+        return bool(b) and (n == b or b.startswith(n))
 
     async def tekst(self, d: dict):
         async with self.wyslij_lock:
@@ -317,8 +331,8 @@ class Urzadzenie:
                     self.pilnuj_partiala(tekst)
                 elif typ.startswith("committed_transcript") and tekst and typ == "committed_transcript":
                     self.anuluj_pilnowanie()
-                    if self.odp_task and not self.odp_task.done() and self.faza == "thinking":
-                        log.info("%s: commit po domknieciu partialem - pomijam (%s)", self.nazwa, tekst[:40])
+                    if self.ten_sam(tekst):
+                        log.info("%s: commit tego samego, co juz obslugiwane - pomijam (%s)", self.nazwa, tekst[:40])
                         continue
                     log.info("%s: uslyszane: %s", self.nazwa, tekst)
                     await self.mowa_wykryta(tekst, wymus=True)
@@ -353,6 +367,8 @@ class Urzadzenie:
     def pilnuj_partiala(self, tekst: str):
         if self.odp_task and not self.odp_task.done():
             return
+        if self.ten_sam(tekst):
+            return
         if tekst == self.partial_txt and self.partial_task and not self.partial_task.done():
             return
         self.partial_txt = tekst
@@ -373,9 +389,20 @@ class Urzadzenie:
     async def mowa_wykryta(self, tekst: str, wymus: bool = False):
         # wejscie w slowo: mowa w trakcie odpowiedzi
         if self.odp_task and not self.odp_task.done():
+            if self.ten_sam(tekst):
+                return  # STT powtorzyl wypowiedz, na ktora wlasnie odpowiadamy
             if len(tekst) < BARGE_MIN_CHARS and not wymus:
                 return
-            log.info("%s: wejscie w slowo (%s)", self.nazwa, tekst[:40])
+            if not self.mowi:
+                # Krzeslaw jeszcze nic nie powiedzial = to dopowiedzenie, nie przerwanie
+                if _norm(tekst).startswith(_norm(self.biezacy)):
+                    self.kontynuacja = self.prefiks  # nowy tekst zawiera juz cale poprzednie zdanie
+                else:
+                    self.kontynuacja = f"{self.prefiks} {self.biezacy}".strip()
+                log.info("%s: dopowiedzenie (%s) - lacze z: %s", self.nazwa, tekst[:40], self.kontynuacja[:60])
+            else:
+                self.kontynuacja = ""
+                log.info("%s: wejscie w slowo (%s)", self.nazwa, tekst[:40])
             self.odp_task.cancel()
             # 0.1.11: odp_task=None od razu, zeby pilnuj_partiala() objal juz ten partial
             # (cancel() konczy task dopiero w nastepnej iteracji petli)
@@ -391,9 +418,17 @@ class Urzadzenie:
     async def odpowiedz(self, tekst: str):
         t0 = time.monotonic()
         surowy = tekst
-        tekst = usun_klip(tekst)
-        if tekst != surowy:
-            log.info("%s: wyciety tekst zachety: %r -> %r", self.nazwa, surowy[:60], tekst[:60])
+        self.biezacy = surowy
+        self.prefiks = self.kontynuacja
+        self.kontynuacja = ""
+        if self.po_klipie:
+            self.po_klipie = False
+            tekst = usun_klip(tekst)
+            if tekst != surowy:
+                log.info("%s: wyciety tekst zachety: %r -> %r", self.nazwa, surowy[:60], tekst[:60])
+        if self.prefiks:
+            tekst = f"{self.prefiks} {tekst}"
+            log.info("%s: pelna wypowiedz: %s", self.nazwa, tekst[:160])
         if len(tekst.strip(" .,!?-")) < 2:
             log.info("%s: po wycieciu zachety nic nie zostalo - slucham dalej", self.nazwa)
             return
@@ -425,6 +460,7 @@ class Urzadzenie:
             await self.tekst({"type": "error", "audible": True, "message": str(e)[:200]})
         finally:
             self.mowi = False
+            self.koniec_ts = time.monotonic()
 
     async def synteza(self, tekst: str, t1: float):
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE}/stream?output_format=pcm_24000"
@@ -457,6 +493,7 @@ class Urzadzenie:
         if k == self.ostatni_klip and len(KLIPY) > 1:
             k = (k + 1) % len(KLIPY)
         self.ostatni_klip = k
+        self.po_klipie = True
         pcm = wzmocnij(KLIPY[k], wzmocnienie_db() - KLIP_BAZA_DB)
         # 2026-12-20: mikrofon NIE jest wycinany w trakcie klipu (ludzie mowia od razu po slowie
         # wybudzenia); echo klipu tlumi AEC XVF3800, a tekst klipu wycina usun_klip().
@@ -468,6 +505,8 @@ class Urzadzenie:
         # nowym wybudzeniu / rozlaczeniu.
         if nowa_sesja:
             self.anuluj_pilnowanie()
+            self.biezacy = self.prefiks = self.kontynuacja = ""
+            self.po_klipie = False
         self.gra_do = 0.0
         if self.odp_task and not self.odp_task.done():
             self.odp_task.cancel()
