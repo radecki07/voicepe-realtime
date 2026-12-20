@@ -204,6 +204,7 @@ class Urzadzenie:
         self.stt_blokada_do = 0.0
         self.ignoruj_mic_do = 0.0
         self.ostatni_klip = -1
+        self.gra_do = 0.0  # kiedy urzadzenie skonczy grac to, co juz dostalo
         # diagnostyka sesji STT
         self.d_ramki = 0
         self.d_suma2 = 0.0
@@ -225,6 +226,9 @@ class Urzadzenie:
         await self.tekst({"type": "phase", "value": wartosc, **extra})
 
     async def audio(self, pcm: bytes):
+        # PCM16 24 kHz mono = 48000 B/s; urzadzenie gra wolniej niz wysylamy, wiec liczymy koniec grania
+        teraz = time.monotonic()
+        self.gra_do = max(self.gra_do, teraz) + len(pcm) / 48000
         async with self.wyslij_lock:
             for i in range(0, len(pcm), FRAME):
                 if self.ws.closed:
@@ -365,6 +369,9 @@ class Urzadzenie:
             log.info("%s: wejscie w slowo (%s)", self.nazwa, tekst[:40])
             self.odp_task.cancel()
             self.mowi = False
+            self.gra_do = 0.0
+            await self.faza_("listening")  # firmware na 'listening' czysci bufor glosnika
+            return
         if self.faza != "listening":
             await self.faza_("listening")
 
@@ -392,6 +399,9 @@ class Urzadzenie:
             do_syntezy = oczysc(mowa)
             if do_syntezy:
                 await self.synteza(do_syntezy, t1)
+                zostalo = self.gra_do - time.monotonic()
+                if zostalo > 0:
+                    await asyncio.sleep(zostalo + 0.15)
             await self.faza_("idle", followup=dalej)
             if not dalej:
                 self.conv_ts = time.monotonic()  # kontekst zostaje na nastepne wybudzenie
