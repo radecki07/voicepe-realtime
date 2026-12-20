@@ -56,6 +56,12 @@ TOKEN = O.get("device_token", "")
 FOLLOW_MS = int(O.get("follow_up_ms", 8000))
 GAIN_DB = float(O.get("gain_db", 0.0))
 BARGE_MIN_CHARS = int(O.get("barge_in_min_chars", 6))
+# 0.1.16: tury bez slowa wybudzenia (okno kontynuacji) - agent ocenia, czy to do niego
+PREFIKS_DALEJ = (
+    "(Ciagla rozmowa w kuchni: to zdanie mikrofon zlapal po Twojej poprzedniej odpowiedzi, bez slowa "
+    "wybudzenia. Jesli nie jest skierowane do Ciebie - rozmowa domownikow miedzy soba, telefon, telewizor, "
+    "inny asystent glosowy, przypadkowe slowa - odpowiedz wylacznie: [cisza]) "
+)
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
 KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.35))
 KONIEC_NIEPELNY_S = float(O.get("koniec_niepelny_s", 1.6))
@@ -251,6 +257,7 @@ class Urzadzenie:
         self.krz_tekst = ""
         self.echo_do = 0.0
         self.koniec_ts = 0.0
+        self.po_wybudzeniu = False  # pierwsza tura po slowie wybudzenia nie jest filtrowana
         self.po_klipie = False  # wycinanie tekstu zachety tylko w pierwszej wypowiedzi po wybudzeniu
 
     def ten_sam(self, tekst: str) -> bool:
@@ -514,6 +521,9 @@ class Urzadzenie:
         if len(tekst.strip(" .,!?-")) < 2:
             log.info("%s: po wycieciu zachety nic nie zostalo - slucham dalej", self.nazwa)
             return
+        pierwsza, self.po_wybudzeniu = self.po_wybudzeniu, False
+        if not pierwsza:
+            tekst = PREFIKS_DALEJ + tekst
         try:
             await self.faza_("thinking")
             if time.monotonic() - self.conv_ts > CONV_TTL_S:
@@ -534,12 +544,16 @@ class Urzadzenie:
                 tekst = (
                     "(Dopowiedzenie do mojej poprzedniej wypowiedzi. Twojej poprzedniej odpowiedzi nie "
                     "uslyszalem - odpowiedz jeszcze raz, lacznie na calosc. Nie wykonuj ponownie akcji, "
-                    f"ktore juz wykonales.) {dop}"
+                    f"ktore juz wykonales.) {'' if pierwsza else PREFIKS_DALEJ}{dop}"
                 )
             mowa = (((wynik.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
             dalej = bool(wynik.get("continue_conversation"))
             t1 = time.monotonic()
             log.info("%s: agent %.2f s: %s", self.nazwa, t1 - t0, mowa[:120])
+            if "[cisza]" in mowa.lower() or _norm(mowa) in ("", "cisza"):
+                log.info("%s: nie do mnie - milcze i koncze rozmowe", self.nazwa)
+                await self.faza_("idle", followup=False)
+                return
             do_syntezy = oczysc(mowa)
             self.krz_tekst = do_syntezy
             if do_syntezy:
@@ -647,6 +661,7 @@ async def ws_urzadzenia(request: web.Request):
                 )
             elif typ == "wake":
                 await u.przerwij(nowa_sesja=True)
+                u.po_wybudzeniu = True
                 if u.stt is None or u.stt.closed:
                     u.bufor = []
                 asyncio.create_task(u.stt_otworz())
