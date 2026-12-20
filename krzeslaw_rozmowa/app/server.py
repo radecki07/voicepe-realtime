@@ -45,6 +45,7 @@ VOICE = O.get("voice_id", "hIssydxXZ1WuDorjx6Ic")
 TTS_MODEL = O.get("tts_model", "eleven_v4_turbo")
 STT_MODEL = O.get("stt_model", "scribe_v2_realtime")
 STT_SILENCE = float(O.get("stt_silence_s", 0.6))
+PARTIAL_DOMKNIJ_S = float(O.get("partial_domknij_s", 1.4))
 AGENT = O.get("agent_id", "conversation.claude_conversation")
 PORT = int(O.get("websocket_port", 8090))
 TOKEN = O.get("device_token", "")
@@ -200,6 +201,15 @@ class Urzadzenie:
         self.stt_blokada_do = 0.0
         self.ignoruj_mic_do = 0.0
         self.ostatni_klip = -1
+        # diagnostyka sesji STT
+        self.d_ramki = 0
+        self.d_suma2 = 0.0
+        self.d_probki = 0
+        self.d_partiale = 0
+        self.d_ostatni = ""
+        # domkniecie wypowiedzi po stabilnym partialu (VAD nie zamyka przy halasie tla)
+        self.partial_txt = ""
+        self.partial_task = None
 
     async def tekst(self, d: dict):
         async with self.wyslij_lock:
@@ -253,6 +263,14 @@ class Urzadzenie:
             if not self.otwiera and self.stt is not None and self.stt.closed:
                 asyncio.create_task(self.stt_otworz())  # STT zamkniete przez ElevenLabs - otworz ponownie
             return
+        self.d_ramki += 1
+        if self.d_ramki % 5 == 0:  # co 5. ramka do RMS, zeby nie mielic CPU
+            import array
+
+            a = array.array("h")
+            a.frombytes(pcm[: len(pcm) // 2 * 2])
+            self.d_suma2 += sum(v * v for v in a)
+            self.d_probki += len(a)
         try:
             await self.stt.send_json(
                 {
@@ -274,8 +292,15 @@ class Urzadzenie:
                 typ = d.get("message_type", "")
                 tekst = (d.get("text") or "").strip()
                 if typ == "partial_transcript" and tekst:
+                    self.d_partiale += 1
+                    self.d_ostatni = tekst
                     await self.mowa_wykryta(tekst)
+                    self.pilnuj_partiala(tekst)
                 elif typ.startswith("committed_transcript") and tekst and typ == "committed_transcript":
+                    self.anuluj_pilnowanie()
+                    if self.odp_task and not self.odp_task.done() and self.faza == "thinking":
+                        log.info("%s: commit po domknieciu partialem - pomijam (%s)", self.nazwa, tekst[:40])
+                        continue
                     log.info("%s: uslyszane: %s", self.nazwa, tekst)
                     await self.mowa_wykryta(tekst, wymus=True)
                     self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
@@ -287,7 +312,42 @@ class Urzadzenie:
         except Exception as e:  # noqa: BLE001
             log.warning("%s: STT czytanie: %r", self.nazwa, e)
         finally:
-            log.info("%s: STT zamkniete", self.nazwa)
+            rms = (self.d_suma2 / self.d_probki) ** 0.5 if self.d_probki else 0.0
+            import math
+
+            dbfs = 20 * math.log10(rms / 32768) if rms > 0 else -120.0
+            log.info(
+                "%s: STT zamkniete (ramek %d, mikrofon %.1f dBFS, partiali %d, ostatni: %s)",
+                self.nazwa, self.d_ramki, dbfs, self.d_partiale, self.d_ostatni[:60],
+            )
+            self.d_ramki = self.d_partiale = self.d_probki = 0
+            self.d_suma2 = 0.0
+            self.d_ostatni = ""
+
+    def anuluj_pilnowanie(self):
+        if self.partial_task and not self.partial_task.done():
+            self.partial_task.cancel()
+        self.partial_task = None
+
+    def pilnuj_partiala(self, tekst: str):
+        if self.odp_task and not self.odp_task.done():
+            return
+        if tekst == self.partial_txt and self.partial_task and not self.partial_task.done():
+            return
+        self.partial_txt = tekst
+        self.anuluj_pilnowanie()
+        self.partial_task = asyncio.create_task(self._domknij_po(tekst))
+
+    async def _domknij_po(self, tekst: str):
+        try:
+            await asyncio.sleep(PARTIAL_DOMKNIJ_S)
+        except asyncio.CancelledError:
+            return
+        if self.odp_task and not self.odp_task.done():
+            return
+        log.info("%s: uslyszane (domkniete bez ciszy): %s", self.nazwa, tekst)
+        self.partial_txt = ""
+        self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
 
     async def mowa_wykryta(self, tekst: str, wymus: bool = False):
         # wejscie w slowo: mowa w trakcie odpowiedzi
@@ -365,6 +425,7 @@ class Urzadzenie:
         await self.audio(pcm)
 
     async def przerwij(self, seq=None):
+        self.anuluj_pilnowanie()
         if self.odp_task and not self.odp_task.done():
             self.odp_task.cancel()
         if seq is not None:
