@@ -53,7 +53,23 @@ GAIN_DB = float(O.get("gain_db", 0.0))
 BARGE_MIN_CHARS = int(O.get("barge_in_min_chars", 6))
 CONV_TTL_S = int(O.get("conversation_ttl_s", 300))
 HA_WS = os.environ.get("HA_WS", "ws://supervisor/core/websocket")
-HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN") or O.get("ha_token", "")
+def _token_supervisora() -> str:
+    t = os.environ.get("SUPERVISOR_TOKEN") or os.environ.get("HASSIO_TOKEN")
+    if t:
+        return t
+    for f in ("/run/s6/container_environment/SUPERVISOR_TOKEN", "/run/s6/container_environment/HASSIO_TOKEN",
+              "/var/run/s6/container_environment/SUPERVISOR_TOKEN"):
+        try:
+            with open(f) as h:
+                t = h.read().strip()
+            if t:
+                return t
+        except OSError:
+            pass
+    return O.get("ha_token", "")
+
+
+HA_TOKEN = _token_supervisora()
 
 FRAME = 4800  # max bajtow PCM na ramke (protokol)
 KLIPY_GLOB = O.get("wake_clips_glob", "/homeassistant/esphome/sounds/krz_wake_*.flac")
@@ -103,7 +119,7 @@ class HA:
             await self.ws.send_json({"type": "auth", "access_token": HA_TOKEN})
             msg = await self.ws.receive_json()
         if msg.get("type") != "auth_ok":
-            raise RuntimeError(f"HA auth: {msg}")
+            raise RuntimeError(f"HA auth (token {len(HA_TOKEN)} zn.): {msg}")
         asyncio.create_task(self._czytaj(self.ws))
         log.info("HA: polaczono")
 
@@ -130,7 +146,7 @@ class HA:
             self.oczekujace[self.n] = f
             await self.ws.send_json(dane)
         d = await asyncio.wait_for(f, timeout)
-        if not d.get("success", False):
+        if d.get("type") == "result" and not d.get("success", False):
             raise RuntimeError(f"HA: {d.get('error')}")
         return d.get("result") or {}
 
@@ -424,6 +440,11 @@ async def test_stt(app: web.Application, klucz: str) -> str:
 
 async def autotest(app: web.Application):
     global EL_KEY
+    try:
+        await app["ha"].komenda({"type": "ping"}, timeout=10)
+        log.info("Autotest HA: OK (token %d zn.)", len(HA_TOKEN))
+    except Exception as e:  # noqa: BLE001
+        log.error("Autotest HA: %r", e)
     kandydaci = [("opcja dodatku", EL_KEY), ("integracja ElevenLabs w HA", klucz_z_ha())]
     for nazwa, k in kandydaci:
         if not k:
