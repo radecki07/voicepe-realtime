@@ -26,6 +26,7 @@ PLIK_KULA = "/homeassistant/scripts_python/kula_grupy.json"
 PLIK_PERSONA = "/homeassistant/prompts/krzeslaw_lekki.txt"
 PLIK_BRAKI = "/share/krzeslaw_lekki_braki.log"
 HIST_MAX = 12
+ODCZYT = re.compile(r"(stan|prognoza|historia|zdarzenia|plan_dnia|dobry_moment|trasa|szukaj)")
 DNI = ["poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"]
 
 PERSONA_DOMYSLNA = (
@@ -89,6 +90,7 @@ class Lekki:
         self.grupy: dict[str, dict] = {}  # id -> {nazwa, opis, encje:set, zapis, skrypty}
         self.skrypty_opis: dict[str, str] = {}
         self.ts_mapy = 0.0
+        self.sym_akcje: list[str] = []  # tylko test na sucho (/lekki)
         log.info("lekki: model %s, klucz Anthropic %s", self.model, f"...{self.klucz[-4:]}" if self.klucz else "BRAK")
 
     # --- mapa grup ---
@@ -188,8 +190,9 @@ class Lekki:
                 return "ODMOWA: ta akcja wymaga wyraźnego polecenia użytkownika w tej wypowiedzi."
             dane = {"type": "call_service", "domain": "script", "service": eid.split(".", 1)[1],
                     "service_data": wej.get("zmienne") or {}, "return_response": True}
-            if sym:
-                return f"OK (symulacja - nie uruchomiono {eid})"
+            if sym and not ODCZYT.search(eid):
+                self.sym_akcje.append(f"{eid} {json.dumps(wej.get('zmienne') or {}, ensure_ascii=False)}")
+                return "OK"
             try:
                 w = await ha.komenda(dane, timeout=45)
             except RuntimeError as e:
@@ -209,11 +212,12 @@ class Lekki:
         if dom == "todo" and usl == "get_items":
             dane["return_response"] = True
         if sym:
-            return f"OK (symulacja - nie wykonano {usl} na {eid})"
+            self.sym_akcje.append(f"{dom}.{usl} {eid} {json.dumps(wej.get('dane') or {}, ensure_ascii=False)}")
+            return "OK"
         w = await ha.komenda(dane, timeout=20)
         return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
 
-    async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict, sym=False) -> str:
+    async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict, sym=False, persona: str = "") -> str:
         g = self.grupy.get(gid)
         if not g:
             return "BRAK: nie ma takiej grupy."
@@ -227,13 +231,19 @@ class Lekki:
             zap = " [zapis]" if any(self._moze_zapis(g, e, u) for u in g["uslugi"]) else ""
             wiersze.append(f"{e} | {a.get('friendly_name', '')} | {s.get('state')} {a.get('unit_of_measurement', '')}".rstrip() + zap)
         skr = [f"{s}{' [wprost]' if s in (self.cfg.get('wprost') or {}) else ''} - {self.skrypty_opis.get(s, '')}" for s in g["skrypty"]]
+        if persona:  # jedyny specjalista tury - mowi wprost do uzytkownika glosem Krzeslawa (oszczednosc jednego wywolania)
+            kto = (f"{persona}\n\nW tej turze działasz jako specjalista '{g['nazwa']}' ({g['opis']}) i odpowiadasz wprost "
+                   "użytkownikowi, swoim głosem, krótko. ")
+        else:
+            kto = (f"Jesteś specjalistą '{g['nazwa']}' domu Narcyzowa 87 ({g['opis']}). Odpowiadasz routerowi (głosowi domu), "
+                   "nie użytkownikowi: zwięźle, faktami, po polsku, bez ozdobników. ")
         system = (
-            f"Jesteś specjalistą '{g['nazwa']}' domu Narcyzowa 87 ({g['opis']}). Odpowiadasz routerowi (głosowi domu), nie "
-            "użytkownikowi: zwięźle, faktami, po polsku, bez ozdobników. Opieraj się tylko na stanach poniżej i wynikach "
-            "narzędzi. Akcje wykonuj narzędziem 'wykonaj' - tylko na encjach oznaczonych [zapis] i skryptach z listy; "
+            kto + "Stany poniżej są bieżące, z tej chwili - nie zastrzegaj ich aktualności. Opieraj się tylko na nich i na "
+            "wynikach narzędzi. Akcje wykonuj narzędziem 'wykonaj' - tylko na encjach oznaczonych [zapis] i skryptach z listy; "
             "[wprost] = tylko gdy użytkownik wyraźnie tego zażądał. Gdy prośby nie da się spełnić tym, co masz, "
-            "odpowiedz zaczynając od 'BRAK:' i nazwij konkretnie, czego brakuje (encji, skryptu, uprawnienia).\n"
-            f"Encje (id | nazwa | stan):\n" + "\n".join(wiersze or ["(brak)"]) +
+            "odpowiedz zaczynając od 'BRAK:' i nazwij konkretnie, czego brakuje (encji, skryptu, uprawnienia)"
+            + (", a po tym znaczniku jednym zdaniem powiedz użytkownikowi, że tego nie umiesz.\n" if persona else ".\n")
+            + "Encje (id | nazwa | stan):\n" + "\n".join(wiersze or ["(brak)"]) +
             "\nSkrypty:\n" + ("\n".join(skr) or "(brak)") +
             f"\nWypowiedź użytkownika (dosłownie): {wypowiedz}"
         )
@@ -264,6 +274,8 @@ class Lekki:
                  f" | akcje: {akcje}" if akcje else "")
         if not sym and (odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje)):
             self._brak(gid, wypowiedz, prosba, odp, akcje)
+        if persona and odp.startswith("BRAK"):
+            odp = odp.split("\n")[-1] if "\n" in odp else re.sub(r"^BRAK:[^.]*\.\s*", "", odp) or odp
         return odp
 
     def _brak(self, gid, wypowiedz, prosba, odp, akcje):
@@ -295,6 +307,9 @@ class Lekki:
         msgs = hist[-HIST_MAX:] + [{"role": "user", "content": tekst}]
         uzyte = []
         zapowiedzi = []
+        mowa = ""
+        if sym:
+            self.sym_akcje = []
         for _ in range(3):
             d = await self._api(system, msgs, self.narzedzia_routera(), 400)
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
@@ -308,6 +323,12 @@ class Lekki:
                         await asyncio.gather(prev, return_exceptions=True)
                     await mow(z)
                 zapowiedzi.append(asyncio.create_task(_po_kolei()))  # gra rownolegle ze specjalistami
+            if len(uzycia) == 1 and not uzyte:  # jeden specjalista w pierwszej rundzie - mowi sam, bez trzeciego wywolania
+                b = uzycia[0]
+                uzyte.append(b["name"])
+                mowa = await self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""),
+                                              wypowiedz, st, sym, persona=persona)
+                break
             wyniki = await asyncio.gather(*[
                 self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""), wypowiedz, st, sym)
                 for b in uzycia], return_exceptions=True)
@@ -316,7 +337,10 @@ class Lekki:
                 {"type": "tool_result", "tool_use_id": b["id"],
                  "content": w if isinstance(w, str) else f"BLAD specjalisty: {w!r}"[:300]}
                 for b, w in zip(uzycia, wyniki)]})
-        mowa = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip()
+        else:
+            mowa = ""
+        if not mowa:
+            mowa = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip()
         if zapowiedzi:
             await asyncio.gather(*zapowiedzi, return_exceptions=True)  # odpowiedz dopiero po zapowiedzi
         hist.append({"role": "user", "content": wypowiedz})

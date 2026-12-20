@@ -1031,7 +1031,8 @@ async def test_lekki(request: web.Request):
         odp = await request.app["lekki"].tura(PREFIKS_STT + q, q, [], mow, sym=True)
     except Exception as e:  # noqa: BLE001
         return web.json_response({"blad": repr(e)[:300]}, status=500)
-    return web.json_response({"q": q, "zapowiedzi": zap, "odpowiedz": odp, "czas_s": round(time.monotonic() - t0, 2)})
+    return web.json_response({"q": q, "zapowiedzi": zap, "odpowiedz": odp, "akcje_symulowane": request.app["lekki"].sym_akcje,
+                              "czas_s": round(time.monotonic() - t0, 2)})
 
 
 def main():
