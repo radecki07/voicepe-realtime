@@ -1,7 +1,7 @@
 name: Krzesław — ciągła rozmowa
-version: "0.1.23"
+version: "0.1.24"
 slug: krzeslaw_rozmowa
-description: Narcyzowa 87 (D-VOI-CIAGLA) - ciagla rozmowa z Krzeslawem na ReSpeakerze. STT ElevenLabs Scribe realtime -> agent rozmowy HA (Claude) -> ElevenLabs TTS, z wchodzeniem w slowo.
+description: Narcyzowa 87 (D-VOI-CIAGLA) - ciagla rozmowa z Krzeslawem na ReSpeakerze. STT ElevenLabs Scribe realtime -> agent rozmowy HA (Claude) albo lekki Krzeslaw (router + specjalisci) -> ElevenLabs TTS, z wchodzeniem w slowo.
 url: https://github.com/radecki07/voicepe-realtime
 arch:
   - aarch64
@@ -28,6 +28,8 @@ options:
   barge_in_min_chars: 6
   conversation_ttl_s: 300
   wake_clips_glob: "/homeassistant/esphome/sounds/krz_wake_*.flac"
+  tryb_agenta: "stary"
+  lekki_model: ""
 schema:
   elevenlabs_api_key: password
   voice_id: str
@@ -42,3 +44,5 @@ schema:
   barge_in_min_chars: int(1,40)
   conversation_ttl_s: int(0,3600)
   wake_clips_glob: str
+  tryb_agenta: list(stary|nowy)
+  lekki_model: str?

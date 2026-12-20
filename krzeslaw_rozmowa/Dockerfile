@@ -7,5 +7,5 @@ RUN apt-get update \
     && pip3 install "aiohttp>=3.9,<4"
 COPY app /app
 WORKDIR /app
-RUN python3 -m py_compile /app/server.py /app/godziny.py
+RUN python3 -m py_compile /app/server.py /app/godziny.py /app/lekki.py
 CMD ["python3", "/app/server.py"]

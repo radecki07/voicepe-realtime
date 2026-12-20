@@ -26,6 +26,7 @@ import aiohttp
 from aiohttp import web
 
 from godziny import zamien
+from lekki import Lekki
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("krzeslaw")
@@ -170,6 +171,32 @@ def ustawienia_glosu() -> dict:
         return dict(GLOS_DOMYSLNY)
 
 
+TRYB_AGENTA = O.get("tryb_agenta", "stary")
+LEKKI_MODEL = O.get("lekki_model", "")
+
+
+def tryb_agenta() -> str:
+    """0.1.24: stary = pelny Krzeslaw (agent rozmowy HA), nowy = lekki router + specjalisci.
+    Przelaczenie bez wdrozenia: krzeslaw_config.json -> rozmowa_tryb."""
+    try:
+        with open(KRZ_CFG) as f:
+            t = json.load(f).get("rozmowa_tryb")
+        if t in ("stary", "nowy"):
+            return t
+    except Exception:  # noqa: BLE001
+        pass
+    return TRYB_AGENTA
+
+
+def zapowiedzi_wl() -> bool:
+    """0.1.24: zapowiedzi specjalistow (debug), wylaczenie: krzeslaw_config.json -> rozmowa_zapowiedzi: false."""
+    try:
+        with open(KRZ_CFG) as f:
+            return bool(json.load(f).get("rozmowa_zapowiedzi", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def wzmocnienie_db() -> float:
     """To samo wzmocnienie co natywny Krzeslaw (rozmowa_wzmocnienie_db), odczyt przy kazdej odpowiedzi."""
     try:
@@ -269,6 +296,7 @@ class Urzadzenie:
         self.faza = "idle"
         self.conv_id = None
         self.conv_ts = 0.0
+        self.lekki_hist: list = []  # 0.1.24: historia rozmowy lekkiego Krzeslawa
         self.mowi = False  # odpowiedz gra (dla wejscia w slowo)
         self.slucha_od = 0.0
         self.wyslij_lock = asyncio.Lock()
@@ -639,14 +667,16 @@ class Urzadzenie:
             log.info("%s: po wycieciu zachety nic nie zostalo - slucham dalej", self.nazwa)
             return
         pierwsza, self.po_wybudzeniu = self.po_wybudzeniu, False
+        uz = tekst  # surowe slowa uzytkownika (bramki 'wprost' lekkiego Krzeslawa)
         if not pierwsza:
             tekst = PREFIKS_DALEJ + tekst
         try:
             await self.faza_("thinking")
             if time.monotonic() - self.conv_ts > CONV_TTL_S:
                 self.conv_id = None
+                self.lekki_hist = []
             while True:
-                wynik = await self.app["ha"].rozmowa(PREFIKS_STT + tekst, self.conv_id, None)
+                wynik = await self.agent(PREFIKS_STT + tekst, uz)
                 self.conv_id = wynik.get("conversation_id") or self.conv_id
                 self.conv_ts = time.monotonic()
                 # kolejka: jesli uzytkownik cos dolozyl, ta odpowiedz nie jest czytana -
@@ -657,6 +687,7 @@ class Urzadzenie:
                 if not self.kolejka:
                     break
                 dop, self.kolejka = self.kolejka, ""
+                uz = dop
                 log.info("%s: agent odpowiedzial, ale jest dopowiedzenie - pytam ponownie: %s", self.nazwa, dop[:120])
                 tekst = (
                     "(Dopowiedzenie do mojej poprzedniej wypowiedzi. Twojej poprzedniej odpowiedzi nie "
@@ -691,6 +722,20 @@ class Urzadzenie:
         finally:
             self.mowi = False
             self.koniec_ts = time.monotonic()
+
+    async def agent(self, tekst: str, uz: str) -> dict:
+        if tryb_agenta() == "nowy" and "lekki" in self.app:
+            mowa = await self.app["lekki"].tura(tekst, uz, self.lekki_hist, self.zapowiedz if zapowiedzi_wl() else None)
+            return {"response": {"speech": {"plain": {"speech": mowa}}}, "continue_conversation": True}
+        return await self.app["ha"].rozmowa(tekst, self.conv_id, None)
+
+    async def zapowiedz(self, tekst: str):
+        """0.1.24 debug: krotkie slowo, gdy lekki Krzeslaw uruchamia specjaliste."""
+        try:
+            self.krz_tekst = tekst
+            await self.synteza(tekst, time.monotonic())
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: zapowiedz: %r", self.nazwa, e)
 
     async def synteza(self, tekst: str, t1: float):
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE}/stream?output_format=pcm_24000"
@@ -954,6 +999,10 @@ async def autotest(app: web.Application):
 async def start(app: web.Application):
     app["http"] = aiohttp.ClientSession()
     app["ha"] = HA(app["http"])
+    try:
+        app["lekki"] = Lekki(app, LEKKI_MODEL)
+    except Exception as e:  # noqa: BLE001
+        log.error("Lekki Krzeslaw nie wystartowal: %r", e)
     await zaladuj_klipy()
 
     async def po_starcie():

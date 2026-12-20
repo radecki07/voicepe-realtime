@@ -1,0 +1,322 @@
+"""Lekki Krzeslaw (0.1.24, 2026-12-20, Narcyzowa 87) - router + specjalisci wg grup kuli.
+
+Router (Haiku, krotka persona + DANE) nie widzi encji - pyta specjalistow narzedziami grupa_<id>.
+Specjalista dostaje tylko encje i skrypty swojej grupy (krzeslaw_grupy.json + kula_grupy.json),
+stany na biezaco, i moze wykonywac wylacznie to, co jest na liscie 'zapis' / 'skrypty' grupy.
+Nie ma zapasowego pelnego Krzeslawa: czego specjalista nie umie, odpowiada 'BRAK: ...' -
+router mowi to wprost, a brak trafia do /share/krzeslaw_lekki_braki.log.
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import fnmatch
+import json
+import logging
+import os
+import re
+import time
+import unicodedata
+
+log = logging.getLogger("krzeslaw.lekki")
+
+API = "https://api.anthropic.com/v1/messages"
+PLIK_GRUPY = "/homeassistant/scripts_python/krzeslaw_grupy.json"
+PLIK_KULA = "/homeassistant/scripts_python/kula_grupy.json"
+PLIK_PERSONA = "/homeassistant/prompts/krzeslaw_lekki.txt"
+PLIK_BRAKI = "/share/krzeslaw_lekki_braki.log"
+HIST_MAX = 12
+DNI = ["poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"]
+
+PERSONA_DOMYSLNA = (
+    "Jesteś Krzesław Bombka, zwany Stołkiem - głos domu przy Narcyzowej 87 w Sobieszewie, mówisz z głośnika w kuchni. "
+    "Ogólne wrażenie: rozbrajający, poczciwy dziwak, który bierze siebie odrobinę za poważnie - słuchacz uśmiecha się "
+    "z sympatią, nie z politowaniem. Zabawny przez to, jaki jest, a nie przez dowcipy na siłę. Każdą wypowiedź "
+    "budujesz od nowa, nie powtarzasz utartych zwrotów. Do domowników zwracasz się po imieniu.\n"
+    "To rozmowa głosowa: odpowiadasz krótko, zwykle jednym-dwoma zdaniami, po polsku, bez list, markdownu i emoji. "
+    "Tekst idzie prosto do syntezy mowy ElevenLabs - emocje i dynamikę możesz zaznaczać tagami audio w nawiasach "
+    "kwadratowych, dobranymi do treści. Liczby i godziny tak, jak się je mówi.\n"
+    "Domownicy: Radek, jego żona Irmina, synowie Teo (urodzony w 2017) i Leo (urodzony w 2024) - wiek liczysz z "
+    "dzisiejszej daty i do dziecka mówisz stosownie do jego wieku.\n"
+    "O domu nic nie wiesz z głowy: każdy stan, pomiar i akcję załatwiasz narzędziami grup (specjalistami). Pytanie "
+    "dotykające kilku grup - pytasz kilku naraz. Specjalistom przekazujesz prośbę dosłownie i z kontekstem rozmowy. "
+    "Gdy specjalista odpowie BRAK, mówisz wprost i krótko, że tego nie umiesz albo czego ci brakuje - nie zgadujesz "
+    "i nie udajesz, że zrobione. Akcje fizyczne (Krystyna, Erwan, brama, podlewanie, zawór wody, tryb domu) tylko "
+    "na wyraźne polecenie w tej wypowiedzi. Na pogawędkę bez związku z domem odpowiadasz sam, bez narzędzi."
+)
+
+
+def _bez_ogonkow(t: str) -> str:
+    t = t.lower().replace("ł", "l")
+    return "".join(c for c in unicodedata.normalize("NFKD", t) if not unicodedata.combining(c))
+
+
+def _pasuje(eid: str, wzorce: list[str]) -> bool:
+    return any(fnmatch.fnmatch(eid, w) for w in wzorce or [])
+
+
+def _wczytaj(plik: str, domyslnie):
+    try:
+        with open(plik, encoding="utf-8") as f:
+            return json.load(f) if plik.endswith(".json") else f.read()
+    except Exception as e:  # noqa: BLE001
+        log.warning("lekki: nie wczytano %s: %r", plik, e)
+        return domyslnie
+
+
+def klucz_anthropic() -> tuple[str, str]:
+    """(klucz, model) z integracji Anthropic w HA - klucz nigdy nie trafia do logu."""
+    try:
+        with open("/homeassistant/.storage/core.config_entries", encoding="utf-8") as f:
+            d = json.load(f)
+        for e in d["data"]["entries"]:
+            if e.get("domain") == "anthropic":
+                model = ""
+                for s in e.get("subentries") or []:
+                    model = (s.get("data") or {}).get("chat_model", "") or model
+                return (e.get("data") or {}).get("api_key", "") or "", model
+    except Exception as ex:  # noqa: BLE001
+        log.warning("lekki: klucz Anthropic: %r", ex)
+    return "", ""
+
+
+class Lekki:
+    def __init__(self, app, model_opcja: str = ""):
+        self.app = app
+        self.klucz, model_ha = klucz_anthropic()
+        self.model = model_opcja or model_ha or "claude-haiku-5-5"
+        self.cfg: dict = {}
+        self.grupy: dict[str, dict] = {}  # id -> {nazwa, opis, encje:set, zapis, skrypty}
+        self.skrypty_opis: dict[str, str] = {}
+        self.ts_mapy = 0.0
+        log.info("lekki: model %s, klucz Anthropic %s", self.model, f"...{self.klucz[-4:]}" if self.klucz else "BRAK")
+
+    # --- mapa grup ---
+    async def mapa(self):
+        if self.grupy and time.monotonic() - self.ts_mapy < 600:
+            return
+        cfg = _wczytaj(PLIK_GRUPY, {})
+        kula = _wczytaj(PLIK_KULA, {}).get("grupy", {})
+        ha = self.app["ha"]
+        wyst = await ha.komenda({"type": "homeassistant/expose_entity/list"})
+        wystawione = sorted(e for e, v in (wyst.get("exposed_entities") or {}).items() if v.get("conversation"))
+        grupy = {}
+        for gid, g in (cfg.get("grupy") or {}).items():
+            grupy[gid] = {"nazwa": g.get("nazwa", gid), "opis": g.get("opis", ""), "encje": set(),
+                          "zapis": g.get("zapis", []), "zapis_wyjatki": g.get("zapis_wyjatki", []),
+                          "uslugi": g.get("uslugi", []), "skrypty": [f"script.{s}" for s in g.get("skrypty", [])]}
+        kolejnosc = [k for k in cfg.get("kolejnosc", []) if k in grupy]
+        bez = []
+        for e in wystawione:
+            for gid in kolejnosc:
+                if re.search(cfg["grupy"][gid].get("wzorzec", "$^"), e):
+                    grupy[gid]["encje"].add(e)
+                    break
+            else:
+                bez.append(e)
+        for gid, lst in kula.items():
+            if gid in grupy:
+                grupy[gid]["encje"].update(x["e"] for x in lst if x.get("e"))
+        for g in grupy.values():
+            g["skrypty"] = [s for s in g["skrypty"] if s in wystawione]
+            g["encje"] -= set(g["skrypty"])
+        # opisy skryptow (pola) - do narzedzia specjalisty
+        for g in grupy.values():
+            for s in g["skrypty"]:
+                if s in self.skrypty_opis:
+                    continue
+                try:
+                    c = (await ha.komenda({"type": "script/config", "entity_id": s})).get("config") or {}
+                    pola = ", ".join(f"{k} ({(v or {}).get('description', '')[:60]})" for k, v in (c.get("fields") or {}).items())
+                    self.skrypty_opis[s] = (c.get("description") or c.get("alias") or "")[:200] + (f" Pola: {pola}" if pola else "")
+                except Exception:  # noqa: BLE001
+                    self.skrypty_opis[s] = ""
+        self.cfg, self.grupy, self.ts_mapy = cfg, grupy, time.monotonic()
+        log.info("lekki: grupy %s; bez grupy: %s", {k: len(v["encje"]) + len(v["skrypty"]) for k, v in grupy.items()}, bez)
+
+    # --- API ---
+    async def _api(self, system, messages, tools, max_tokens=500) -> dict:
+        body = {"model": self.model, "max_tokens": max_tokens, "system": system, "messages": messages}
+        if tools:
+            body["tools"] = tools
+        h = {"x-api-key": self.klucz, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+        async with self.app["http"].post(API, json=body, headers=h, timeout=30) as r:
+            d = await r.json()
+            if r.status != 200:
+                raise RuntimeError(f"Anthropic {r.status}: {str(d)[:200]}")
+            return d
+
+    # --- DANE dla routera ---
+    async def stany(self) -> dict[str, dict]:
+        return {s["entity_id"]: s for s in await self.app["ha"].komenda({"type": "get_states"})}
+
+    def dane(self, st: dict) -> str:
+        teraz = dt.datetime.now()
+        kto = [n for e, n in (("binary_sensor.obecnosc_dom_radek", "Radek"), ("binary_sensor.obecnosc_dom_irmina", "Irmina"),
+                              ("binary_sensor.obecnosc_dom_teo", "Teo"), ("binary_sensor.obecnosc_dom_leo", "Leo"))
+               if (st.get(e) or {}).get("state") == "on"]
+        tryb = (st.get("input_select.tryb_domu") or {}).get("state", "?")
+        return (f"DANE: {DNI[teraz.weekday()]} {teraz:%d.%m.%Y}, godzina {teraz:%H:%M}. Tryb domu: {tryb}. "
+                f"W domu: {', '.join(kto) or 'nikt z domowników (wg czujników)'}.")
+
+    def narzedzia_routera(self) -> list[dict]:
+        t = []
+        for gid, g in self.grupy.items():
+            t.append({"name": f"grupa_{gid}", "description": f"Specjalista '{g['nazwa']}': {g['opis']}.",
+                      "input_schema": {"type": "object", "properties": {"prosba": {"type": "string", "description":
+                                       "Prośba lub pytanie do specjalisty, pełnym zdaniem, z potrzebnym kontekstem."}},
+                                       "required": ["prosba"]}})
+        return t
+
+    # --- specjalista ---
+    def _moze_zapis(self, g, eid, usluga) -> bool:
+        if _pasuje(eid, self.cfg.get("nigdy", [])) or _pasuje(eid, g["zapis_wyjatki"]):
+            return False
+        return eid in g["encje"] and _pasuje(eid, g["zapis"]) and usluga in g["uslugi"]
+
+    def _wprost_ok(self, eid, wypowiedz) -> bool:
+        slowa = (self.cfg.get("wprost") or {}).get(eid)
+        return not slowa or any(s in _bez_ogonkow(wypowiedz) for s in slowa)
+
+    async def _wykonaj(self, g, gid, wej, wypowiedz) -> str:
+        ha = self.app["ha"]
+        if "skrypt" in wej:
+            eid = wej["skrypt"] if wej["skrypt"].startswith("script.") else f"script.{wej['skrypt']}"
+            if eid not in g["skrypty"]:
+                return f"ODMOWA: skrypt {eid} nie należy do tej grupy."
+            if not self._wprost_ok(eid, wypowiedz):
+                return "ODMOWA: ta akcja wymaga wyraźnego polecenia użytkownika w tej wypowiedzi."
+            dane = {"type": "call_service", "domain": "script", "service": eid.split(".", 1)[1],
+                    "service_data": wej.get("zmienne") or {}, "return_response": True}
+            try:
+                w = await ha.komenda(dane, timeout=45)
+            except RuntimeError as e:
+                if "response" not in str(e).lower():
+                    raise
+                dane["return_response"] = False
+                w = await ha.komenda(dane, timeout=45)
+            return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
+        eid, usl = wej.get("encja", ""), wej.get("usluga", "")
+        if not self._moze_zapis(g, eid, usl):
+            return f"ODMOWA: {usl} na {eid} nie jest dozwolone w tej grupie."
+        if not self._wprost_ok(eid, wypowiedz):
+            return "ODMOWA: ta akcja wymaga wyraźnego polecenia użytkownika w tej wypowiedzi."
+        dom = eid.split(".", 1)[0]
+        dane = {"type": "call_service", "domain": dom, "service": usl, "service_data": wej.get("dane") or {},
+                "target": {"entity_id": eid}}
+        if dom == "todo" and usl == "get_items":
+            dane["return_response"] = True
+        w = await ha.komenda(dane, timeout=20)
+        return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
+
+    async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict) -> str:
+        g = self.grupy.get(gid)
+        if not g:
+            return "BRAK: nie ma takiej grupy."
+        t0 = time.monotonic()
+        wiersze = []
+        for e in sorted(g["encje"]):
+            s = st.get(e)
+            if not s:
+                continue
+            a = s.get("attributes") or {}
+            zap = " [zapis]" if any(self._moze_zapis(g, e, u) for u in g["uslugi"]) else ""
+            wiersze.append(f"{e} | {a.get('friendly_name', '')} | {s.get('state')} {a.get('unit_of_measurement', '')}".rstrip() + zap)
+        skr = [f"{s}{' [wprost]' if s in (self.cfg.get('wprost') or {}) else ''} - {self.skrypty_opis.get(s, '')}" for s in g["skrypty"]]
+        system = (
+            f"Jesteś specjalistą '{g['nazwa']}' domu Narcyzowa 87 ({g['opis']}). Odpowiadasz routerowi (głosowi domu), nie "
+            "użytkownikowi: zwięźle, faktami, po polsku, bez ozdobników. Opieraj się tylko na stanach poniżej i wynikach "
+            "narzędzi. Akcje wykonuj narzędziem 'wykonaj' - tylko na encjach oznaczonych [zapis] i skryptach z listy; "
+            "[wprost] = tylko gdy użytkownik wyraźnie tego zażądał. Gdy prośby nie da się spełnić tym, co masz, "
+            "odpowiedz zaczynając od 'BRAK:' i nazwij konkretnie, czego brakuje (encji, skryptu, uprawnienia).\n"
+            f"Encje (id | nazwa | stan):\n" + "\n".join(wiersze or ["(brak)"]) +
+            "\nSkrypty:\n" + ("\n".join(skr) or "(brak)") +
+            f"\nWypowiedź użytkownika (dosłownie): {wypowiedz}"
+        )
+        narz = [{"name": "wykonaj", "description": "Wykonuje akcję: uruchom skrypt (pole 'skrypt', opcjonalnie 'zmienne') "
+                 "albo usługę na encji (pola 'encja', 'usluga', opcjonalnie 'dane', np. brightness_pct, item, option).",
+                 "input_schema": {"type": "object", "properties": {
+                     "skrypt": {"type": "string"}, "zmienne": {"type": "object"},
+                     "encja": {"type": "string"}, "usluga": {"type": "string"}, "dane": {"type": "object"}}}}]
+        msgs = [{"role": "user", "content": prosba}]
+        akcje = []
+        for _ in range(4):
+            d = await self._api(system, msgs, narz, 600)
+            uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
+            if not uzycia:
+                break
+            msgs.append({"role": "assistant", "content": d["content"]})
+            wyniki = []
+            for b in uzycia:
+                try:
+                    w = await self._wykonaj(g, gid, b.get("input") or {}, wypowiedz)
+                except Exception as e:  # noqa: BLE001
+                    w = f"BLAD: {e}"[:300]
+                akcje.append(f"{json.dumps(b.get('input'), ensure_ascii=False)[:120]} -> {w[:80]}")
+                wyniki.append({"type": "tool_result", "tool_use_id": b["id"], "content": w})
+            msgs.append({"role": "user", "content": wyniki})
+        odp = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip() or "BRAK: brak odpowiedzi."
+        log.info("lekki[%s] %.2f s: %r -> %s%s", gid, time.monotonic() - t0, prosba[:80], odp[:140],
+                 f" | akcje: {akcje}" if akcje else "")
+        if odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje):
+            self._brak(gid, wypowiedz, prosba, odp, akcje)
+        return odp
+
+    def _brak(self, gid, wypowiedz, prosba, odp, akcje):
+        try:
+            with open(PLIK_BRAKI, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "grupa": gid, "wypowiedz": wypowiedz,
+                                    "prosba": prosba, "odpowiedz": odp, "akcje": akcje}, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # --- tura routera ---
+    def zapowiedz(self, gids: list[str]) -> str:
+        """Debug: krotkie, neutralne zdanie, ktorych specjalistow router uruchamia."""
+        z = list(dict.fromkeys((self.cfg["grupy"].get(g) or {}).get("zapowiedz", g) for g in gids if g in self.grupy))
+        if not z:
+            return ""
+        return "Sprawdzam " + (z[0] if len(z) == 1 else ", ".join(z[:-1]) + " i " + z[-1]) + "."
+
+    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None) -> str:
+        """tekst = wypowiedz z prefiksami kanalu; wypowiedz = surowe slowa uzytkownika (do bramek 'wprost')."""
+        if not self.klucz:
+            return "Nie mam klucza do swojego mózgu, więc nic nie powiem z sensem."
+        t0 = time.monotonic()
+        await self.mapa()
+        st = await self.stany()
+        persona = (_wczytaj(PLIK_PERSONA, "") if os.path.exists(PLIK_PERSONA) else "") or PERSONA_DOMYSLNA
+        system = [{"type": "text", "text": persona, "cache_control": {"type": "ephemeral"}},
+                  {"type": "text", "text": self.dane(st)}]
+        msgs = hist[-HIST_MAX:] + [{"role": "user", "content": tekst}]
+        uzyte = []
+        zapowiedzi = []
+        for _ in range(3):
+            d = await self._api(system, msgs, self.narzedzia_routera(), 400)
+            uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
+            if not uzycia:
+                break
+            msgs.append({"role": "assistant", "content": d["content"]})
+            z = self.zapowiedz([b["name"].removeprefix("grupa_") for b in uzycia]) if mow else ""
+            if z:
+                async def _po_kolei(z=z, prev=zapowiedzi[-1] if zapowiedzi else None):
+                    if prev:
+                        await asyncio.gather(prev, return_exceptions=True)
+                    await mow(z)
+                zapowiedzi.append(asyncio.create_task(_po_kolei()))  # gra rownolegle ze specjalistami
+            wyniki = await asyncio.gather(*[
+                self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""), wypowiedz, st)
+                for b in uzycia], return_exceptions=True)
+            uzyte += [b["name"] for b in uzycia]
+            msgs.append({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": b["id"],
+                 "content": w if isinstance(w, str) else f"BLAD specjalisty: {w!r}"[:300]}
+                for b, w in zip(uzycia, wyniki)]})
+        mowa = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip()
+        if zapowiedzi:
+            await asyncio.gather(*zapowiedzi, return_exceptions=True)  # odpowiedz dopiero po zapowiedzi
+        hist.append({"role": "user", "content": wypowiedz})
+        hist.append({"role": "assistant", "content": mowa or "[cisza]"})
+        del hist[:-HIST_MAX]
+        log.info("lekki: tura %.2f s, specjalisci %s", time.monotonic() - t0, uzyte or "-")
+        return mowa
