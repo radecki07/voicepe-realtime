@@ -64,7 +64,7 @@ PREFIKS_DALEJ = (
     "dalszy ciag tematu Twojej poprzedniej odpowiedzi, zwrot po imieniu lub cos podobnego do imienia Krzeslaw "
     "(rozpoznawanie mowy myli je np. z Krzysztof). Odpowiedz wylacznie: [cisza] TYLKO gdy wyraznie widac, ze "
     "ktos mowi do kogos innego - domownicy miedzy soba, rozmowa telefoniczna, telewizor, inny asystent glosowy - "
-    "albo to samo potakniecie typu dobrze, ok, mhm. W razie watpliwosci odpowiadaj.) "
+    "albo to samo potakniecie typu dobrze, ok, mhm. W razie watpliwosci odpowiadaj. W tym kanale nie pytasz \"Czy to do mnie?\" i nie odpowiadasz \"Mhm.\" - zamiast tego [cisza].) "
 )
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
 KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.35))
@@ -78,11 +78,12 @@ WYPELNIACZE = set("yy yyy eee ee em mmm hmm mhm yhm uhm no aha".split())
 # 0.1.17: przyciszanie jak w trybie rozmowy Claude - glos uzytkownika w trakcie mowy Krzeslawa
 # sciasza go o DUCK_DB; wraca do pelnej glosnosci po DUCK_HOLD_S ciszy, pelne wejscie w slowo = stop
 DUCK_DB = float(O.get("duck_db", -12.0))
-DUCK_HOLD_S = float(O.get("duck_hold_s", 1.2))
+DUCK_HOLD_S = float(O.get("duck_hold_s", 1.5))
+DUCK_POWROT_S = float(O.get("duck_powrot_s", 0.5))  # 0.1.20: plynny powrot do pelnej glosnosci
 # 0.1.19: bramka glosnosci - echo Krzeslawa w mikrofonie ma ok. -28..-40 dBFS, glos przy urzadzeniu -18..-26
 # (pomiar 20.12, bloki 0,25 s). Realtime STT przekreca echo tak, ze filtr slow go nie lapie.
 BARGE_DB = float(O.get("barge_db", -26.0))
-STOPY = set("stop czekaj cisza przestań dość wystarczy krzesław".split())
+STOPY = set("stop czekaj poczekaj zaczekaj cisza przestań dość wystarczy krzesław".split())
 
 
 def wyglada_na_koniec(tekst: str) -> bool:
@@ -138,13 +139,13 @@ KLIP_BAZA_DB = float(O.get("klipy_baza_db", 9.5))  # klipy zachety nagrane juz z
 _LIM = 0.891  # -1 dBFS, jak alimiter w krzeslaw_tts/glosnosc.py
 
 
-def sciszaj(pcm: bytes, g0: float, g1: float) -> bytes:
+def sciszaj(pcm: bytes, g0: float, g1: float, rampa: int = 480) -> bytes:
     """Mnozy probki przez wzmocnienie, z rampa 20 ms od g0 do g1 (bez trzaskow)."""
     import array
 
     a = array.array("h")
     a.frombytes(pcm[: len(pcm) // 2 * 2])
-    r = min(len(a), 480) or 1
+    r = min(len(a), rampa) or 1
     for i, v in enumerate(a):
         g = g0 + (g1 - g0) * i / r if i < r else g1
         a[i] = int(v * g)
@@ -325,9 +326,16 @@ class Urzadzenie:
         if self.blok_n >= MIC_RATE // 4:
             rms = (self.blok_s2 / self.blok_n) ** 0.5
             self.blok_s2, self.blok_n = 0.0, 0
-            if rms > 0 and 20 * math.log10(rms / 32768) > BARGE_DB:
+            db = 20 * math.log10(rms / 32768) if rms > 0 else -120.0
+            if db > BARGE_DB:
                 t = time.monotonic()
                 self.glosne = [x for x in self.glosne if t - x < 15] + [t]
+                # 0.1.20: sciszanie od samego glosu (jak tryb rozmowy Claude), bez czekania na tekst STT:
+                # dwa glosne bloki pod rzad albo jeden wyraznie glosny
+                if self.mowi and (db > BARGE_DB + 3 or self.glos_blisko(t - 0.6, 2)):
+                    if t >= self.przycisz_do:
+                        log.info("%s: glos przy urzadzeniu (%.0f dB) - przyciszam", self.nazwa, db)
+                    self.przycisz_do = t + DUCK_HOLD_S
 
     def glos_blisko(self, od: float, ile: int = 2) -> bool:
         """Czy od chwili od mikrofon mial co najmniej ile glosnych blokow (czlowiek przy urzadzeniu, nie echo)."""
@@ -387,6 +395,11 @@ class Urzadzenie:
             if not self.mowi:
                 self.kolejka = f"{self.kolejka} {tekst}".strip()
                 log.info("%s: dopowiedzenie do kolejki: %s", self.nazwa, tekst[:120])
+            elif len(_norm(tekst).split()) >= 2 and not same_wypelniacze(tekst):
+                # 0.1.20: krotkie pytanie w trakcie mowy (nie przerwalo od razu) - po jego koncu odpowiadamy na nie
+                log.info("%s: pytanie w trakcie mowy - przerywam i odpowiadam: %s", self.nazwa, tekst[:60])
+                await self._przerwij_mowe()
+                self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
             else:
                 log.info("%s: krotki wtret w trakcie mowy - pomijam: %s", self.nazwa, tekst[:60])
             return
@@ -420,8 +433,13 @@ class Urzadzenie:
             self.gra_do = max(self.gra_do, teraz) + len(ramka) / 48000
             self.echo_do = self.gra_do + 2.0
             cel = 10 ** (DUCK_DB / 20) if teraz < self.przycisz_do else 1.0
+            rampa = 480
+            if cel > self.g_akt:  # powrot plynny przez DUCK_POWROT_S, nie skokiem
+                krok = (1.0 - 10 ** (DUCK_DB / 20)) * (len(ramka) / 48000) / max(DUCK_POWROT_S, 0.05)
+                cel = min(cel, self.g_akt + krok)
+                rampa = len(ramka) // 2
             if cel != 1.0 or self.g_akt != 1.0:
-                ramka = sciszaj(ramka, self.g_akt, cel)
+                ramka = sciszaj(ramka, self.g_akt, cel, rampa)
             self.g_akt = cel
             async with self.wyslij_lock:
                 if self.ws.closed:
@@ -551,6 +569,16 @@ class Urzadzenie:
             return
         self.koniec_segmentu(tekst, "bez ciszy")
 
+    async def _przerwij_mowe(self):
+        if self.odp_task and not self.odp_task.done():
+            self.odp_task.cancel()
+        self.odp_task = None
+        self.mowi = False
+        self.gra_do = 0.0
+        self.przycisz_do = 0.0
+        self.kolejka = ""
+        await self.faza_("listening")  # firmware na 'listening' czysci bufor glosnika
+
     async def mowa_wykryta(self, tekst: str, wymus: bool = False):
         if self.mowi:
             # Krzeslaw mowi - prawdziwe wejscie w slowo: milknie od razu, wypowiedz idzie jako nowa tura
@@ -567,19 +595,13 @@ class Urzadzenie:
                 self.przycisz_do = time.monotonic() + DUCK_HOLD_S
             if len(nowe) < BARGE_MIN_CHARS and not wymus:
                 return
-            if self.to_echo(nowe) or len(_norm(nowe).split()) < 2 and not any(
-                w in STOPY for w in _norm(nowe).split()
-            ):
+            slowa = len(_norm(nowe).split())
+            # 0.1.20: jak Claude - krotkie wtracenie tylko scisza; milknie przy stop/czekaj, przy 4+ slowach
+            # albo gdy mowa trwa ponad sekunde (4 glosne bloki po 0,25 s w ostatnich 1,5 s)
+            if self.to_echo(nowe) or not (stop or slowa >= 4 or (slowa >= 2 and self.glos_blisko(time.monotonic() - 1.5, 4))):
                 return
             log.info("%s: wejscie w slowo (%s)", self.nazwa, nowe[:40])
-            if self.odp_task and not self.odp_task.done():
-                self.odp_task.cancel()
-            self.odp_task = None
-            self.mowi = False
-            self.gra_do = 0.0
-            self.przycisz_do = 0.0
-            self.kolejka = ""
-            await self.faza_("listening")  # firmware na 'listening' czysci bufor glosnika
+            await self._przerwij_mowe()
             return
         if self.odp_task and not self.odp_task.done():
             return  # agent mysli - dopowiedzenie zbiera sie w segmentach i trafi do kolejki
