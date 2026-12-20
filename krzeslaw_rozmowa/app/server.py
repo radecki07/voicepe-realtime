@@ -207,6 +207,7 @@ class Urzadzenie:
         self.d_probki = 0
         self.d_partiale = 0
         self.d_ostatni = ""
+        self.nagranie = bytearray()  # mikrofon sesji STT do diagnostyki (/share/krzeslaw_rozmowa)
         # domkniecie wypowiedzi po stabilnym partialu (VAD nie zamyka przy halasie tla)
         self.partial_txt = ""
         self.partial_task = None
@@ -264,6 +265,8 @@ class Urzadzenie:
                 asyncio.create_task(self.stt_otworz())  # STT zamkniete przez ElevenLabs - otworz ponownie
             return
         self.d_ramki += 1
+        if len(self.nagranie) < 16000 * 2 * 60:
+            self.nagranie += pcm
         if self.d_ramki % 5 == 0:  # co 5. ramka do RMS, zeby nie mielic CPU
             import array
 
@@ -320,6 +323,8 @@ class Urzadzenie:
                 "%s: STT zamkniete (ramek %d, mikrofon %.1f dBFS, partiali %d, ostatni: %s)",
                 self.nazwa, self.d_ramki, dbfs, self.d_partiale, self.d_ostatni[:60],
             )
+            zapisz_nagranie(bytes(self.nagranie), self.d_ostatni)
+            self.nagranie = bytearray()
             self.d_ramki = self.d_partiale = self.d_probki = 0
             self.d_suma2 = 0.0
             self.d_ostatni = ""
@@ -502,6 +507,36 @@ async def zaladuj_klipy():
             KLIPY.append(pcm)
             KLIPY_PLIKI.append(f)
     log.info("Klipy wybudzenia: %d z %d plikow (%s)", len(KLIPY), len(pliki), KLIPY_GLOB)
+
+
+NAGRANIA_DIR = "/share/krzeslaw_rozmowa"
+
+
+def zapisz_nagranie(pcm: bytes, tekst: str):
+    if len(pcm) < 16000:
+        return
+    try:
+        import glob
+        import wave
+
+        os.makedirs(NAGRANIA_DIR, exist_ok=True)
+        nazwa = time.strftime("%Y%m%d_%H%M%S")
+        with wave.open(f"{NAGRANIA_DIR}/{nazwa}.wav", "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(pcm)
+        with open(f"{NAGRANIA_DIR}/{nazwa}.txt", "w") as f:
+            f.write(tekst)
+        stare = sorted(glob.glob(f"{NAGRANIA_DIR}/*.wav"))[:-10]
+        for x in stare:
+            for e in (x, x[:-4] + ".txt"):
+                try:
+                    os.remove(e)
+                except OSError:
+                    pass
+    except Exception as e:  # noqa: BLE001
+        log.warning("Zapis nagrania: %r", e)
 
 
 KLIPY_PLIKI: list[str] = []
