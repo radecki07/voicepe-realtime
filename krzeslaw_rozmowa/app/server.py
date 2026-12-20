@@ -395,21 +395,47 @@ async def zaladuj_klipy():
     log.info("Klipy wybudzenia: %d z %d plikow (%s)", len(KLIPY), len(pliki), KLIPY_GLOB)
 
 
-async def autotest(app: web.Application):
-    h = {"xi-api-key": EL_KEY}
+def klucz_z_ha() -> str:
+    """Klucz z integracji ElevenLabs w HA (ten sam, ktorym dziala glos Krzeslawa) - bez przepisywania przez ludzi."""
     try:
-        async with app["http"].get("https://api.elevenlabs.io/v1/models", headers=h) as r:
-            log.info("Autotest ElevenLabs klucz (models): HTTP %s", r.status)
-        url = (
-            f"wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id={STT_MODEL}"
-            "&audio_format=pcm_16000&language_code=pl&commit_strategy=vad"
-        )
-        ws = await app["http"].ws_connect(url, headers=h)
-        m = await asyncio.wait_for(ws.receive(), 5)
-        log.info("Autotest STT: %s", str(m.data)[:200])
-        await ws.close()
+        with open("/homeassistant/.storage/core.config_entries", encoding="utf-8") as f:
+            d = json.load(f)
+        for e in d["data"]["entries"]:
+            if e.get("domain") == "elevenlabs":
+                return (e.get("data") or {}).get("api_key", "") or ""
     except Exception as e:  # noqa: BLE001
-        log.warning("Autotest: %r", e)
+        log.warning("Klucz z HA: %r", e)
+    return ""
+
+
+async def test_stt(app: web.Application, klucz: str) -> str:
+    url = (
+        f"wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id={STT_MODEL}"
+        "&audio_format=pcm_16000&language_code=pl&commit_strategy=vad"
+    )
+    try:
+        ws = await app["http"].ws_connect(url, headers={"xi-api-key": klucz})
+        m = await asyncio.wait_for(ws.receive(), 5)
+        await ws.close()
+        return str(m.data)[:160]
+    except Exception as e:  # noqa: BLE001
+        return repr(e)
+
+
+async def autotest(app: web.Application):
+    global EL_KEY
+    kandydaci = [("opcja dodatku", EL_KEY), ("integracja ElevenLabs w HA", klucz_z_ha())]
+    for nazwa, k in kandydaci:
+        if not k:
+            log.info("Klucz (%s): brak", nazwa)
+            continue
+        wynik = await test_stt(app, k)
+        log.info("Klucz (%s, ...%s): STT -> %s", nazwa, k[-4:], wynik)
+        if "session_started" in wynik:
+            EL_KEY = k
+            log.info("Uzywam klucza: %s", nazwa)
+            return
+    log.error("Zaden klucz ElevenLabs nie przechodzi STT - rozmowa ciagla nie zadziala")
 
 
 async def start(app: web.Application):
