@@ -88,17 +88,39 @@ def oczysc(tekst: str) -> str:
     return zamien(t).strip()
 
 
-def wzmocnij(pcm: bytes) -> bytes:
-    if not GAIN_DB or len(pcm) < 2:
+KRZ_CFG = O.get("krzeslaw_config", "/homeassistant/scripts_python/krzeslaw_config.json")
+KLIP_BAZA_DB = float(O.get("klipy_baza_db", 9.5))  # klipy zachety nagrane juz z tym wzmocnieniem
+_LIM = 0.891  # -1 dBFS, jak alimiter w krzeslaw_tts/glosnosc.py
+
+
+def wzmocnienie_db() -> float:
+    """To samo wzmocnienie co natywny Krzeslaw (rozmowa_wzmocnienie_db), odczyt przy kazdej odpowiedzi."""
+    try:
+        with open(KRZ_CFG) as f:
+            return float(json.load(f).get("rozmowa_wzmocnienie_db", GAIN_DB) or 0)
+    except Exception:  # noqa: BLE001
+        return GAIN_DB
+
+
+def wzmocnij(pcm: bytes, db: float) -> bytes:
+    """Wzmocnienie + miekki limiter -1 dBFS (bez twardego obcinania)."""
+    if abs(db) < 0.05 or len(pcm) < 2:
         return pcm
     import array
+    import math
 
-    k = 10 ** (GAIN_DB / 20)
+    k = 10 ** (db / 20) / 32768.0
+    t = _LIM
+    r = 1.0 - t
     a = array.array("h")
     a.frombytes(pcm[: len(pcm) // 2 * 2])
     for i, v in enumerate(a):
-        x = int(v * k)
-        a[i] = 32767 if x > 32767 else (-32768 if x < -32768 else x)
+        x = v * k
+        ax = x if x >= 0 else -x
+        if ax > t:
+            ax = t + r * math.tanh((ax - t) / r)
+            x = ax if x >= 0 else -ax
+        a[i] = int(x * 32767)
     return a.tobytes()
 
 
@@ -311,6 +333,7 @@ class Urzadzenie:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE}/stream?output_format=pcm_24000"
         body = {"text": tekst, "model_id": TTS_MODEL, "language_code": "pl"}
         pierwszy = True
+        db = wzmocnienie_db()
         reszta = b""
         async with self.app["http"].post(url, json=body, headers={"xi-api-key": EL_KEY}) as r:
             if r.status != 200:
@@ -326,7 +349,7 @@ class Urzadzenie:
                     self.mowi = True
                     await self.faza_("replying")
                     log.info("%s: pierwszy dzwiek po %.2f s od agenta", self.nazwa, time.monotonic() - t1)
-                await self.audio(wzmocnij(dane[:n]))
+                await self.audio(wzmocnij(dane[:n], db))
 
     async def klip_wybudzenia(self):
         if not KLIPY:
@@ -337,7 +360,7 @@ class Urzadzenie:
         if k == self.ostatni_klip and len(KLIPY) > 1:
             k = (k + 1) % len(KLIPY)
         self.ostatni_klip = k
-        pcm = KLIPY[k]
+        pcm = wzmocnij(KLIPY[k], wzmocnienie_db() - KLIP_BAZA_DB)
         self.ignoruj_mic_do = time.monotonic() + len(pcm) / 48000 + 0.35
         await self.audio(pcm)
 
@@ -407,7 +430,7 @@ async def zaladuj_klipy():
         )
         pcm, _ = await proc.communicate()
         if pcm:
-            KLIPY.append(wzmocnij(pcm))
+            KLIPY.append(pcm)
     log.info("Klipy wybudzenia: %d z %d plikow (%s)", len(KLIPY), len(pliki), KLIPY_GLOB)
 
 
