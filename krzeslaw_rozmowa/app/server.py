@@ -46,6 +46,9 @@ TTS_MODEL = O.get("tts_model", "eleven_v4_turbo")
 STT_MODEL = O.get("stt_model", "scribe_v2_realtime")
 STT_SILENCE = float(O.get("stt_silence_s", 0.6))
 PARTIAL_DOMKNIJ_S = float(O.get("partial_domknij_s", 1.4))
+# 2026-12-20: firmware va_client (ReSpeaker) daje realnie 8 kHz (co druga probka) przy etykiecie 16 kHz -
+# zmierzone: F0 ~258 Hz, Scribe na 16k: "[przyspieszone rozmowy]", na 8k: poprawny tekst.
+MIC_RATE = int(O.get("mic_sample_rate", 8000))
 AGENT = O.get("agent_id", "conversation.claude_conversation")
 PORT = int(O.get("websocket_port", 8090))
 TOKEN = O.get("device_token", "")
@@ -237,7 +240,7 @@ class Urzadzenie:
         self.otwiera = True
         url = (
             "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
-            f"?model_id={STT_MODEL}&audio_format=pcm_16000&language_code=pl"
+            f"?model_id={STT_MODEL}&audio_format=pcm_{MIC_RATE}&language_code=pl"
             f"&commit_strategy=vad&vad_silence_threshold_secs={STT_SILENCE}"
         )
         try:
@@ -265,7 +268,7 @@ class Urzadzenie:
                 asyncio.create_task(self.stt_otworz())  # STT zamkniete przez ElevenLabs - otworz ponownie
             return
         self.d_ramki += 1
-        if len(self.nagranie) < 16000 * 2 * 60:
+        if len(self.nagranie) < MIC_RATE * 2 * 60:
             self.nagranie += pcm
         if self.d_ramki % 5 == 0:  # co 5. ramka do RMS, zeby nie mielic CPU
             import array
@@ -280,7 +283,7 @@ class Urzadzenie:
                     "message_type": "input_audio_chunk",
                     "audio_base_64": base64.b64encode(pcm).decode(),
                     "commit": False,
-                    "sample_rate": 16000,
+                    "sample_rate": MIC_RATE,
                 }
             )
         except Exception as e:  # noqa: BLE001
@@ -524,7 +527,7 @@ def zapisz_nagranie(pcm: bytes, tekst: str):
         with wave.open(f"{NAGRANIA_DIR}/{nazwa}.wav", "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
-            w.setframerate(16000)
+            w.setframerate(MIC_RATE)
             w.writeframes(pcm)
         with open(f"{NAGRANIA_DIR}/{nazwa}.txt", "w") as f:
             f.write(tekst)
