@@ -65,6 +65,7 @@ NIEDOKONCZONE = set(
     "sprawdź powiedz zrób włącz wyłącz ustaw jest są może żeby aby niż jaki jaka jakie".split()
 )
 WYPELNIACZE = set("yy yyy eee ee em mmm hmm no aha".split())
+STOPY = set("stop czekaj cisza przestań dość wystarczy krzesław".split())
 
 
 def wyglada_na_koniec(tekst: str) -> bool:
@@ -246,6 +247,9 @@ class Urzadzenie:
         self.odpal_task = None  # odliczanie konca tury
         self.kolejka = ""  # dopowiedzenia zebrane, gdy agent juz mysli
         self.mowa_ts = 0.0  # ostatni nowy partial (uzytkownik mowi)
+        # 0.1.15: filtr echa - mikrofon lapie wlasny glos Krzeslawa
+        self.krz_tekst = ""
+        self.echo_do = 0.0
         self.koniec_ts = 0.0
         self.po_klipie = False  # wycinanie tekstu zachety tylko w pierwszej wypowiedzi po wybudzeniu
 
@@ -273,7 +277,23 @@ class Urzadzenie:
             self.odpal_task.cancel()
         self.odpal_task = None
 
+    def to_echo(self, tekst: str) -> bool:
+        if not self.krz_tekst or not (self.mowi or time.monotonic() < self.echo_do):
+            return False
+        slowa = _norm(tekst).split()
+        if not slowa:
+            return False
+        ref = set(_norm(self.krz_tekst).split())
+        if len(slowa) <= 2:
+            return all(w in ref for w in slowa) and not any(w in STOPY for w in slowa)
+        return sum(w in ref for w in slowa) / len(slowa) >= 0.5
+
     def koniec_segmentu(self, tekst: str, zrodlo: str):
+        if self.to_echo(self.reszta(tekst)):
+            log.info("%s: echo wlasnego glosu - pomijam: %s", self.nazwa, tekst[:80])
+            self.segment, self.segment_ts = tekst, time.monotonic()
+            self.partial_txt = ""
+            return
         nowe = self.reszta(tekst)
         self.segment, self.segment_ts = tekst, time.monotonic()
         self.partial_txt = ""
@@ -330,6 +350,7 @@ class Urzadzenie:
                 await asyncio.sleep(zapas - AUDIO_LEAD_S)
                 teraz = time.monotonic()
             self.gra_do = max(self.gra_do, teraz) + len(ramka) / 48000
+            self.echo_do = self.gra_do + 2.0
             async with self.wyslij_lock:
                 if self.ws.closed:
                     return
@@ -463,6 +484,10 @@ class Urzadzenie:
             nowe = self.reszta(tekst)
             if len(nowe) < BARGE_MIN_CHARS and not wymus:
                 return
+            if self.to_echo(nowe) or len(_norm(nowe).split()) < 2 and not any(
+                w in STOPY for w in _norm(nowe).split()
+            ):
+                return
             log.info("%s: wejscie w slowo (%s)", self.nazwa, nowe[:40])
             if self.odp_task and not self.odp_task.done():
                 self.odp_task.cancel()
@@ -516,6 +541,7 @@ class Urzadzenie:
             t1 = time.monotonic()
             log.info("%s: agent %.2f s: %s", self.nazwa, t1 - t0, mowa[:120])
             do_syntezy = oczysc(mowa)
+            self.krz_tekst = do_syntezy
             if do_syntezy:
                 await self.synteza(do_syntezy, t1)
                 zostalo = self.gra_do - time.monotonic()
