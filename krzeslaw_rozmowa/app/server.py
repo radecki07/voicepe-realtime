@@ -92,6 +92,9 @@ DUCK_POWROT_S = float(O.get("duck_powrot_s", 0.5))  # 0.1.20: plynny powrot do p
 # (pomiar 20.12, bloki 0,25 s). Realtime STT przekreca echo tak, ze filtr slow go nie lapie.
 # 0.1.30: pomiar 20.12 na torze 16 kHz: echo Krzeslawa -26..-41 dBFS (zwykle -30..-38), glos przy urzadzeniu -11..-17
 BARGE_DB = float(O.get("barge_db", -22.0))
+# 0.1.32: osobny, nizszy prog "czlowiek, nie echo" dla przyjecia wypowiedzi - przy -22 dB odrzucalo Radka mowiacego
+# z dalszej czesci kuchni (log 18:39-18:40). Echo odsiewa dodatkowo porownanie tekstu (to_echo).
+GATE_DB = float(O.get("gate_db", -30.0))
 STOPY = set("stop czekaj poczekaj zaczekaj cisza przestań dość wystarczy krzesław".split())
 
 
@@ -286,6 +289,31 @@ class HA:
         return await self.komenda(dane)
 
 
+def _ton_zamkniecia() -> bytes:
+    """0.1.32: krotki, cichy dzwiek zamkniecia mikrofonu (dwa opadajace tony), PCM16 24 kHz mono."""
+    import array
+    import math
+
+    a = array.array("h")
+    for f, ms in ((880, 90), (660, 120)):
+        n = 24000 * ms // 1000
+        for i in range(n):
+            obw = min(1.0, i / 240, (n - i) / 480)
+            a.append(int(0.22 * 32767 * obw * math.sin(2 * math.pi * f * i / 24000)))
+    return a.tobytes()
+
+
+TON_ZAMKNIECIA = _ton_zamkniecia()
+
+
+def dzwiek_zamkniecia_wl() -> bool:
+    try:
+        with open(KRZ_CFG) as f:
+            return bool(json.load(f).get("rozmowa_dzwiek_zamkniecia", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 class Mowca:
     """0.1.31: mowa strumieniowa - pelne zdania z modelu ida do syntezy, zanim model skonczy (jedna kolejka,
     zapowiedzi specjalistow tez tu, wiec dzwiek nigdy sie nie przeplata)."""
@@ -385,6 +413,7 @@ class Urzadzenie:
         self.blok_s2 = 0.0  # 0.1.19: energia mikrofonu w blokach 0,25 s
         self.blok_n = 0
         self.glosne: list[float] = []  # czasy blokow glosniejszych niz BARGE_DB
+        self.slabe: list[float] = []  # 0.1.32: czasy blokow glosniejszych niz GATE_DB
         self.cichy_log = 0.0
         self.przycisz_do = 0.0  # 0.1.17: do kiedy Krzeslaw gra przyciszony
         self.g_akt = 1.0
@@ -426,6 +455,9 @@ class Urzadzenie:
             rms = (self.blok_s2 / self.blok_n) ** 0.5
             self.blok_s2, self.blok_n = 0.0, 0
             db = 20 * math.log10(rms / 32768) if rms > 0 else -120.0
+            if db > GATE_DB:
+                t0 = time.monotonic()
+                self.slabe = [x for x in self.slabe if t0 - x < 15] + [t0]
             if db > BARGE_DB:
                 t = time.monotonic()
                 self.glosne = [x for x in self.glosne if t - x < 15] + [t]
@@ -436,9 +468,9 @@ class Urzadzenie:
                         log.info("%s: glos przy urzadzeniu (%.0f dB) - przyciszam", self.nazwa, db)
                     self.przycisz_do = t + DUCK_HOLD_S
 
-    def glos_blisko(self, od: float, ile: int = 2) -> bool:
+    def glos_blisko(self, od: float, ile: int = 2, slabe: bool = False) -> bool:
         """Czy od chwili od mikrofon mial co najmniej ile glosnych blokow (czlowiek przy urzadzeniu, nie echo)."""
-        return sum(1 for x in self.glosne if x >= od) >= ile
+        return sum(1 for x in (self.slabe if slabe else self.glosne) if x >= od) >= ile
 
     def to_echo(self, tekst: str) -> bool:
         if not self.krz_tekst or not (self.mowi or time.monotonic() < self.echo_do):
@@ -459,7 +491,7 @@ class Urzadzenie:
 
     def koniec_segmentu(self, tekst: str, zrodlo: str):
         teraz = time.monotonic()
-        if (self.mowi or teraz < self.echo_do) and not self.glos_blisko(max(self.segment_ts, teraz - 8)):
+        if (self.mowi or teraz < self.echo_do) and not self.glos_blisko(max(self.segment_ts, teraz - 8), slabe=True):
             log.info("%s: cichy glos w trakcie/tuz po mowie (echo) - pomijam: %s", self.nazwa, tekst[:80])
             self.segment, self.segment_ts = tekst, teraz
             self.partial_txt = ""
@@ -763,6 +795,7 @@ class Urzadzenie:
             if "[cisza]" in mowa.lower() or _norm(mowa) in ("", "cisza"):
                 log.info("%s: nie do mnie - milcze i koncze rozmowe", self.nazwa)
                 await self.faza_("idle", followup=False)
+                asyncio.create_task(self.dzwiek_zamkniecia())
                 return
             do_syntezy = "" if wynik.get("powiedziane") else oczysc(mowa)
             if do_syntezy:
@@ -805,6 +838,16 @@ class Urzadzenie:
             return {"response": {"speech": {"plain": {"speech": mowa}}}, "continue_conversation": True,
                     "powiedziane": mowca.cos}
         return await self.app["ha"].rozmowa(tekst, self.conv_id, None)
+
+    async def dzwiek_zamkniecia(self):
+        """0.1.32: slyszalny znak, ze mikrofon sie zamknal (koniec okna rozmowy albo [cisza])."""
+        if self.mowi or not dzwiek_zamkniecia_wl():
+            return
+        try:
+            await self.audio(TON_ZAMKNIECIA)
+            log.info("%s: dzwiek zamkniecia mikrofonu", self.nazwa)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: dzwiek zamkniecia: %r", self.nazwa, e)
 
     async def zapowiedz(self, tekst: str):
         """0.1.24 debug: krotkie slowo, gdy lekki Krzeslaw uruchamia specjaliste."""
@@ -915,6 +958,7 @@ async def ws_urzadzenia(request: web.Request):
                 await u.przerwij(d.get("seq"))
             elif typ == "flush":
                 log.info("%s: urzadzenie: flush", nazwa)
+                asyncio.create_task(u.dzwiek_zamkniecia())
     finally:
         await u.przerwij(nowa_sesja=True)
         await u.stt_zamknij()
