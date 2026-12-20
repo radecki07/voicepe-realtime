@@ -1,0 +1,377 @@
+"""Krzeslaw - ciagla rozmowa (D-VOI-CIAGLA, 2026-12-20, Narcyzowa 87).
+
+Serwer dla firmware cienkiego klienta (va_client, protokol voicepe-realtime):
+  urzadzenie -> serwer: tekst start/wake/flush/interrupt/utt_ack, binarnie mikrofon PCM16 16 kHz mono
+  serwer -> urzadzenie: hello, {"type":"phase","value":...}, binarnie PCM16 24 kHz mono, interrupt_ack
+
+Tor: ElevenLabs Scribe realtime (STT strumieniowe, VAD po stronie ElevenLabs)
+     -> agent rozmowy Home Assistanta (ten sam Krzeslaw: prompt, narzedzia, skrypty, conversation_id)
+     -> ElevenLabs TTS strumieniowo (glos Krzeslawa) -> urzadzenie.
+Wejscie w slowo: mikrofon zostaje otwarty w czasie odpowiedzi (firmware barge_in: true, AEC XVF3800);
+gdy STT zobaczy mowe w trakcie odpowiedzi, odpowiedz jest przerywana, urzadzenie dostaje
+phase=listening (firmware czysci wtedy kolejke audio) i nowa wypowiedz idzie do agenta.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+import time
+import uuid
+
+import aiohttp
+from aiohttp import web
+
+from godziny import zamien
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("krzeslaw")
+
+
+def _opcje() -> dict:
+    try:
+        with open("/data/options.json", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return json.loads(os.environ.get("KRZ_OPCJE", "{}"))
+
+
+O = _opcje()
+EL_KEY = O.get("elevenlabs_api_key", "")
+VOICE = O.get("voice_id", "hIssydxXZ1WuDorjx6Ic")
+TTS_MODEL = O.get("tts_model", "eleven_v4_turbo")
+STT_MODEL = O.get("stt_model", "scribe_v2_realtime")
+STT_SILENCE = float(O.get("stt_silence_s", 0.6))
+AGENT = O.get("agent_id", "conversation.claude_conversation")
+PORT = int(O.get("websocket_port", 8090))
+TOKEN = O.get("device_token", "")
+FOLLOW_MS = int(O.get("follow_up_ms", 8000))
+GAIN_DB = float(O.get("gain_db", 0.0))
+BARGE_MIN_CHARS = int(O.get("barge_in_min_chars", 6))
+CONV_TTL_S = int(O.get("conversation_ttl_s", 300))
+HA_WS = os.environ.get("HA_WS", "ws://supervisor/core/websocket")
+HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN") or O.get("ha_token", "")
+
+FRAME = 4800  # max bajtow PCM na ramke (protokol)
+_ZNACZNIKI = re.compile(r"\[[a-zA-Z _-]{2,30}\]")
+
+
+def oczysc(tekst: str) -> str:
+    """Tekst odpowiedzi agenta -> tekst do syntezy (znaczniki konca, godziny slownie)."""
+    t = (tekst or "").strip()
+    while t.endswith(";"):
+        t = t[:-1].rstrip()
+    if TTS_MODEL.startswith("eleven_multilingual") or TTS_MODEL.startswith("eleven_flash"):
+        t = _ZNACZNIKI.sub("", t)  # znaczniki emocji tylko dla modeli, ktore je rozumieja
+    return zamien(t).strip()
+
+
+def wzmocnij(pcm: bytes) -> bytes:
+    if not GAIN_DB or len(pcm) < 2:
+        return pcm
+    import array
+
+    k = 10 ** (GAIN_DB / 20)
+    a = array.array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    for i, v in enumerate(a):
+        x = int(v * k)
+        a[i] = 32767 if x > 32767 else (-32768 if x < -32768 else x)
+    return a.tobytes()
+
+
+class HA:
+    """Trwale polaczenie websocket z Home Assistantem (conversation/process)."""
+
+    def __init__(self, sesja: aiohttp.ClientSession):
+        self.s = sesja
+        self.ws = None
+        self.n = 0
+        self.oczekujace: dict[int, asyncio.Future] = {}
+        self.lock = asyncio.Lock()
+
+    async def _polacz(self):
+        self.ws = await self.s.ws_connect(HA_WS, heartbeat=30)
+        msg = await self.ws.receive_json()
+        if msg.get("type") == "auth_required":
+            await self.ws.send_json({"type": "auth", "access_token": HA_TOKEN})
+            msg = await self.ws.receive_json()
+        if msg.get("type") != "auth_ok":
+            raise RuntimeError(f"HA auth: {msg}")
+        asyncio.create_task(self._czytaj(self.ws))
+        log.info("HA: polaczono")
+
+    async def _czytaj(self, ws):
+        async for m in ws:
+            if m.type != aiohttp.WSMsgType.TEXT:
+                continue
+            d = json.loads(m.data)
+            f = self.oczekujace.pop(d.get("id"), None)
+            if f and not f.done():
+                f.set_result(d)
+        for f in self.oczekujace.values():
+            if not f.done():
+                f.set_exception(ConnectionError("HA ws zamkniete"))
+        self.oczekujace.clear()
+
+    async def komenda(self, dane: dict, timeout: float = 60) -> dict:
+        async with self.lock:
+            if self.ws is None or self.ws.closed:
+                await self._polacz()
+            self.n += 1
+            dane = {"id": self.n, **dane}
+            f = asyncio.get_running_loop().create_future()
+            self.oczekujace[self.n] = f
+            await self.ws.send_json(dane)
+        d = await asyncio.wait_for(f, timeout)
+        if not d.get("success", False):
+            raise RuntimeError(f"HA: {d.get('error')}")
+        return d.get("result") or {}
+
+    async def rozmowa(self, tekst: str, conv_id: str | None, device_id: str | None) -> dict:
+        dane = {"type": "conversation/process", "text": tekst, "agent_id": AGENT, "language": "pl"}
+        if conv_id:
+            dane["conversation_id"] = conv_id
+        if device_id:
+            dane["device_id"] = device_id
+        return await self.komenda(dane)
+
+
+class Urzadzenie:
+    def __init__(self, ws: web.WebSocketResponse, app: web.Application, nazwa: str):
+        self.ws = ws
+        self.app = app
+        self.nazwa = nazwa
+        self.stt = None
+        self.stt_task = None
+        self.odp_task: asyncio.Task | None = None
+        self.faza = "idle"
+        self.conv_id = None
+        self.conv_ts = 0.0
+        self.mowi = False  # odpowiedz gra (dla wejscia w slowo)
+        self.slucha_od = 0.0
+        self.wyslij_lock = asyncio.Lock()
+        self.bufor: list[bytes] = []  # mikrofon w czasie otwierania STT (zeby nie zgubic pierwszych slow)
+        self.otwiera = False
+
+    async def tekst(self, d: dict):
+        async with self.wyslij_lock:
+            if not self.ws.closed:
+                await self.ws.send_str(json.dumps(d))
+
+    async def faza_(self, wartosc: str, **extra):
+        self.faza = wartosc
+        await self.tekst({"type": "phase", "value": wartosc, **extra})
+
+    async def audio(self, pcm: bytes):
+        async with self.wyslij_lock:
+            for i in range(0, len(pcm), FRAME):
+                if self.ws.closed:
+                    return
+                await self.ws.send_bytes(pcm[i : i + FRAME])
+
+    # --- STT ---
+    async def stt_otworz(self):
+        if (self.stt is not None and not self.stt.closed) or self.otwiera:
+            return
+        self.otwiera = True
+        url = (
+            "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+            f"?model_id={STT_MODEL}&audio_format=pcm_16000&language_code=pl"
+            f"&commit_strategy=vad&vad_silence_threshold_secs={STT_SILENCE}"
+        )
+        try:
+            self.stt = await self.app["http"].ws_connect(url, headers={"xi-api-key": EL_KEY}, heartbeat=20)
+            self.stt_task = asyncio.create_task(self.stt_czytaj(self.stt))
+            log.info("%s: STT otwarte (%d ramek z bufora)", self.nazwa, len(self.bufor))
+        finally:
+            self.otwiera = False
+        bufor, self.bufor = self.bufor, []
+        for pcm in bufor:
+            await self.stt_wyslij(pcm)
+
+    async def stt_zamknij(self):
+        if self.stt is not None and not self.stt.closed:
+            await self.stt.close()
+        self.stt = None
+
+    async def stt_wyslij(self, pcm: bytes):
+        if self.otwiera or self.stt is None or self.stt.closed:
+            if len(self.bufor) < 400:  # ok. 8 s przy ramkach 20 ms
+                self.bufor.append(pcm)
+            if not self.otwiera and self.stt is not None and self.stt.closed:
+                asyncio.create_task(self.stt_otworz())  # STT zamkniete przez ElevenLabs - otworz ponownie
+            return
+        try:
+            await self.stt.send_json(
+                {
+                    "message_type": "input_audio_chunk",
+                    "audio_base_64": base64.b64encode(pcm).decode(),
+                    "commit": False,
+                    "sample_rate": 16000,
+                }
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: STT wysylka: %r", self.nazwa, e)
+
+    async def stt_czytaj(self, ws):
+        try:
+            async for m in ws:
+                if m.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                d = json.loads(m.data)
+                typ = d.get("message_type", "")
+                tekst = (d.get("text") or "").strip()
+                if typ == "partial_transcript" and tekst:
+                    await self.mowa_wykryta(tekst)
+                elif typ.startswith("committed_transcript") and tekst and typ == "committed_transcript":
+                    log.info("%s: uslyszane: %s", self.nazwa, tekst)
+                    await self.mowa_wykryta(tekst, wymus=True)
+                    self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
+                elif typ in ("error", "auth_error", "quota_exceeded", "input_error") or typ.endswith("_error"):
+                    log.warning("%s: STT %s", self.nazwa, d)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: STT czytanie: %r", self.nazwa, e)
+        finally:
+            log.info("%s: STT zamkniete", self.nazwa)
+
+    async def mowa_wykryta(self, tekst: str, wymus: bool = False):
+        # wejscie w slowo: mowa w trakcie odpowiedzi
+        if self.odp_task and not self.odp_task.done():
+            if len(tekst) < BARGE_MIN_CHARS and not wymus:
+                return
+            log.info("%s: wejscie w slowo (%s)", self.nazwa, tekst[:40])
+            self.odp_task.cancel()
+            self.mowi = False
+        if self.faza != "listening":
+            await self.faza_("listening")
+
+    # --- odpowiedz ---
+    async def odpowiedz(self, tekst: str):
+        t0 = time.monotonic()
+        try:
+            await self.faza_("thinking")
+            if time.monotonic() - self.conv_ts > CONV_TTL_S:
+                self.conv_id = None
+            wynik = await self.app["ha"].rozmowa(tekst, self.conv_id, None)
+            self.conv_id = wynik.get("conversation_id") or self.conv_id
+            self.conv_ts = time.monotonic()
+            mowa = (((wynik.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
+            dalej = bool(wynik.get("continue_conversation"))
+            t1 = time.monotonic()
+            log.info("%s: agent %.2f s: %s", self.nazwa, t1 - t0, mowa[:120])
+            do_syntezy = oczysc(mowa)
+            if do_syntezy:
+                await self.synteza(do_syntezy, t1)
+            await self.faza_("idle", followup=dalej)
+            if not dalej:
+                self.conv_ts = time.monotonic()  # kontekst zostaje na nastepne wybudzenie
+        except asyncio.CancelledError:
+            log.info("%s: odpowiedz przerwana", self.nazwa)
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.exception("%s: blad odpowiedzi: %r", self.nazwa, e)
+            await self.tekst({"type": "error", "audible": True, "message": str(e)[:200]})
+        finally:
+            self.mowi = False
+
+    async def synteza(self, tekst: str, t1: float):
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE}/stream?output_format=pcm_24000"
+        body = {"text": tekst, "model_id": TTS_MODEL, "language_code": "pl"}
+        pierwszy = True
+        reszta = b""
+        async with self.app["http"].post(url, json=body, headers={"xi-api-key": EL_KEY}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"TTS {r.status}: {(await r.text())[:200]}")
+            async for kawalek in r.content.iter_chunked(4800):
+                dane = reszta + kawalek
+                n = len(dane) // 2 * 2
+                reszta = dane[n:]
+                if not n:
+                    continue
+                if pierwszy:
+                    pierwszy = False
+                    self.mowi = True
+                    await self.faza_("replying")
+                    log.info("%s: pierwszy dzwiek po %.2f s od agenta", self.nazwa, time.monotonic() - t1)
+                await self.audio(wzmocnij(dane[:n]))
+
+    async def przerwij(self, seq=None):
+        if self.odp_task and not self.odp_task.done():
+            self.odp_task.cancel()
+        if seq is not None:
+            await self.tekst({"type": "interrupt_ack", "seq": seq})
+
+
+async def ws_urzadzenia(request: web.Request):
+    if TOKEN and request.query.get("token") != TOKEN and request.headers.get("Authorization") != f"Bearer {TOKEN}":
+        raise web.HTTPUnauthorized()
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=0)
+    await ws.prepare(request)
+    nazwa = request.remote or "urzadzenie"
+    u = Urzadzenie(ws, request.app, nazwa)
+    log.info("%s: polaczono", nazwa)
+    try:
+        async for m in ws:
+            if m.type == aiohttp.WSMsgType.BINARY:
+                await u.stt_wyslij(m.data)
+                continue
+            if m.type != aiohttp.WSMsgType.TEXT:
+                continue
+            try:
+                d = json.loads(m.data)
+            except ValueError:
+                continue
+            typ = d.get("type")
+            if typ == "start":
+                await u.tekst(
+                    {
+                        "type": "hello",
+                        "follow_up_ms": FOLLOW_MS,
+                        "follow_up_open_delay_ms": 300,
+                        "wake_open_delay_ms": 0,
+                        "playback_prebuffer_ms": 150,
+                    }
+                )
+            elif typ == "wake":
+                await u.przerwij()
+                if u.stt is None or u.stt.closed:
+                    u.bufor = []
+                asyncio.create_task(u.stt_otworz())
+                await u.tekst({"type": "ack"})
+            elif typ == "interrupt":
+                await u.przerwij(d.get("seq"))
+            elif typ == "flush":
+                pass
+    finally:
+        await u.przerwij()
+        await u.stt_zamknij()
+        log.info("%s: rozlaczono", nazwa)
+    return ws
+
+
+async def start(app: web.Application):
+    app["http"] = aiohttp.ClientSession()
+    app["ha"] = HA(app["http"])
+
+
+async def stop(app: web.Application):
+    await app["http"].close()
+
+
+def main():
+    if not EL_KEY:
+        log.error("Brak elevenlabs_api_key w konfiguracji dodatku")
+    app = web.Application()
+    app.on_startup.append(start)
+    app.on_cleanup.append(stop)
+    app.router.add_get("/", ws_urzadzenia)
+    app.router.add_get("/ws", ws_urzadzenia)
+    web.run_app(app, port=PORT, access_log=None)
+
+
+if __name__ == "__main__":
+    main()
