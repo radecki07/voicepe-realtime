@@ -286,6 +286,58 @@ class HA:
         return await self.komenda(dane)
 
 
+class Mowca:
+    """0.1.31: mowa strumieniowa - pelne zdania z modelu ida do syntezy, zanim model skonczy (jedna kolejka,
+    zapowiedzi specjalistow tez tu, wiec dzwiek nigdy sie nie przeplata)."""
+
+    ZDANIE = re.compile(r"[.!?\u2026](?=\s)")
+
+    def __init__(self, u):
+        self.u, self.bufor, self.cos, self.t1 = u, "", False, time.monotonic()
+        self.q: asyncio.Queue = asyncio.Queue()
+        self.task = asyncio.create_task(self._praca())
+
+    def dodaj(self, delta: str):
+        self.bufor += delta
+        while True:
+            k = next((m.end() for m in self.ZDANIE.finditer(self.bufor) if m.end() >= 12), None)
+            if k is None:
+                return
+            self.q.put_nowait(self.bufor[:k])
+            self.bufor = self.bufor[k:].lstrip()
+
+    async def zdanie(self, z: str):
+        self.q.put_nowait(z)
+
+    async def koniec(self):
+        if self.bufor.strip():
+            self.q.put_nowait(self.bufor)
+        self.bufor = ""
+        self.q.put_nowait(None)
+        await self.task
+
+    def anuluj(self):
+        if not self.task.done():
+            self.task.cancel()
+
+    async def _praca(self):
+        while True:
+            z = await self.q.get()
+            if z is None:
+                return
+            t = oczysc(z).strip()
+            if not t:
+                continue
+            if not self.cos:
+                self.cos = True
+                self.u.krz_tekst = ""
+            self.u.krz_tekst = f"{self.u.krz_tekst} {t}".strip()[-600:]
+            try:
+                await self.u.synteza(t, self.t1)
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s: synteza zdania: %r", self.u.nazwa, e)
+
+
 class Urzadzenie:
     def __init__(self, ws: web.WebSocketResponse, app: web.Application, nazwa: str):
         self.ws = ws
@@ -681,6 +733,7 @@ class Urzadzenie:
             if time.monotonic() - self.conv_ts > CONV_TTL_S:
                 self.conv_id = None
                 self.lekki_hist = []
+            ponowne = 0
             while True:
                 wynik = await self.agent(PREFIKS_STT + tekst, uz)
                 self.conv_id = wynik.get("conversation_id") or self.conv_id
@@ -690,8 +743,11 @@ class Urzadzenie:
                 tw = time.monotonic()
                 while self.uzytkownik_mowi() and time.monotonic() - tw < 10:
                     await asyncio.sleep(0.1)
-                if not self.kolejka:
+                # 0.1.31: najwyzej jedno ponowne pytanie; gdy odpowiedz juz poszla glosem - dopowiedzenie
+                # bedzie nastepna tura (po tej odpowiedzi), zamiast wyrzucac gotowa odpowiedz w kolko
+                if not self.kolejka or ponowne >= 1 or wynik.get("powiedziane"):
                     break
+                ponowne += 1
                 dop, self.kolejka = self.kolejka, ""
                 uz = dop
                 log.info("%s: agent odpowiedzial, ale jest dopowiedzenie - pytam ponownie: %s", self.nazwa, dop[:120])
@@ -708,10 +764,11 @@ class Urzadzenie:
                 log.info("%s: nie do mnie - milcze i koncze rozmowe", self.nazwa)
                 await self.faza_("idle", followup=False)
                 return
-            do_syntezy = oczysc(mowa)
-            self.krz_tekst = do_syntezy
+            do_syntezy = "" if wynik.get("powiedziane") else oczysc(mowa)
             if do_syntezy:
+                self.krz_tekst = do_syntezy
                 await self.synteza(do_syntezy, t1)
+            if True:
                 zostalo = self.gra_do - time.monotonic()
                 if zostalo > 0:
                     await asyncio.sleep(zostalo + 0.15)
@@ -719,6 +776,11 @@ class Urzadzenie:
             await self.faza_("idle", followup=True)
             if not dalej:
                 self.conv_ts = time.monotonic()  # kontekst zostaje na nastepne wybudzenie
+            if self.kolejka:  # 0.1.31: dopowiedzenie zebrane w trakcie - nastepna tura
+                dop, self.kolejka = self.kolejka, ""
+                log.info("%s: dopowiedzenie jako nastepna tura: %s", self.nazwa, dop[:120])
+                self.mowi = False
+                self.odp_task = asyncio.create_task(self.odpowiedz(dop))
         except asyncio.CancelledError:
             log.info("%s: odpowiedz przerwana", self.nazwa)
             raise
@@ -731,8 +793,17 @@ class Urzadzenie:
 
     async def agent(self, tekst: str, uz: str) -> dict:
         if tryb_agenta() == "nowy" and "lekki" in self.app:
-            mowa = await self.app["lekki"].tura(tekst, uz, self.lekki_hist, self.zapowiedz if zapowiedzi_wl() else None)
-            return {"response": {"speech": {"plain": {"speech": mowa}}}, "continue_conversation": True}
+            # 0.1.31: odpowiedz mowiona w trakcie myslenia (zdanie po zdaniu), zapowiedzi w tej samej kolejce
+            mowca = Mowca(self)
+            try:
+                mowa = await self.app["lekki"].tura(tekst, uz, self.lekki_hist,
+                                                    mowca.zdanie if zapowiedzi_wl() else None, strumien=mowca.dodaj)
+                await mowca.koniec()
+            except BaseException:
+                mowca.anuluj()
+                raise
+            return {"response": {"speech": {"plain": {"speech": mowa}}}, "continue_conversation": True,
+                    "powiedziane": mowca.cos}
         return await self.app["ha"].rozmowa(tekst, self.conv_id, None)
 
     async def zapowiedz(self, tekst: str):

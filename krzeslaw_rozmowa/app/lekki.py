@@ -81,6 +81,48 @@ def klucz_anthropic() -> tuple[str, str]:
     return "", ""
 
 
+class Filtr:
+    """0.1.31: tekst modelu -> mowa na biezaco; [cisza] i BRAK nie ida do glosnika (po BRAK tylko zdanie po '||')."""
+
+    def __init__(self, cel, brak_mow: bool = True):
+        self.cel, self.brak_mow, self.buf, self.tryb = cel, brak_mow, "", None
+
+    def __call__(self, d: str):
+        if self.tryb == "cisza":
+            return
+        if self.tryb == "mow":
+            self.cel(d)
+            return
+        self.buf += d
+        if self.tryb == "brak":
+            self._brak()
+            return
+        t = self.buf.lstrip()
+        if len(t) < 8 and not any(c in t for c in ".!?"):
+            return
+        if t.lower().startswith("[cisza"):
+            self.tryb = "cisza"
+        elif t.startswith("BRAK"):
+            self.tryb, self.buf = "brak", t
+            self._brak()
+        else:
+            self.tryb, self.buf = "mow", ""
+            self.cel(t)
+
+    def _brak(self):
+        if self.brak_mow and "||" in self.buf:
+            reszta = self.buf.split("||", 1)[1].lstrip()
+            self.tryb, self.buf = "mow", ""
+            if reszta:
+                self.cel(reszta)
+
+    def koniec(self):
+        t = self.buf.lstrip()
+        if self.tryb is None and t and not t.lower().startswith("[cisza") and not t.startswith("BRAK"):
+            self.cel(t)
+        self.buf = ""
+
+
 class Lekki:
     def __init__(self, app, model_opcja: str = ""):
         self.app = app
@@ -148,6 +190,46 @@ class Lekki:
             if r.status != 200:
                 raise RuntimeError(f"Anthropic {r.status}: {str(d)[:200]}")
             return d
+
+    async def _api_s(self, system, messages, tools, max_tokens=500, na_tekst=None) -> dict:
+        """0.1.31: jak _api, ale strumieniowo - kazdy kawalek tekstu od razu do na_tekst (mowa w trakcie myslenia)."""
+        if na_tekst is None:
+            return await self._api(system, messages, tools, max_tokens)
+        body = {"model": self.model, "max_tokens": max_tokens, "system": system, "messages": messages, "stream": True}
+        if tools:
+            body["tools"] = tools
+        h = {"x-api-key": self.klucz, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+        bloki: dict[int, dict] = {}
+        async with self.app["http"].post(API, json=body, headers=h, timeout=30) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Anthropic {r.status}: {(await r.text())[:200]}")
+            async for linia in r.content:
+                linia = linia.decode("utf-8", "replace").strip()
+                if not linia.startswith("data:"):
+                    continue
+                ev = json.loads(linia[5:])
+                typ = ev.get("type")
+                if typ == "content_block_start":
+                    b = dict(ev["content_block"])
+                    if b.get("type") == "tool_use":
+                        b["_json"] = ""
+                    bloki[ev["index"]] = b
+                elif typ == "content_block_delta":
+                    b, dl = bloki[ev["index"]], ev["delta"]
+                    if dl.get("type") == "text_delta":
+                        b["text"] = b.get("text", "") + dl["text"]
+                        na_tekst(dl["text"])
+                    elif dl.get("type") == "input_json_delta":
+                        b["_json"] += dl.get("partial_json", "")
+                elif typ == "content_block_stop":
+                    b = bloki[ev["index"]]
+                    if b.get("type") == "tool_use":
+                        b["input"] = json.loads(b.pop("_json") or "{}")
+                elif typ == "error":
+                    raise RuntimeError(f"Anthropic strumien: {str(ev)[:200]}")
+        if hasattr(na_tekst, "koniec"):
+            na_tekst.koniec()
+        return {"content": [bloki[i] for i in sorted(bloki)]}
 
     # --- DANE dla routera ---
     async def stany(self) -> dict[str, dict]:
@@ -219,7 +301,7 @@ class Lekki:
         return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
 
     async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict, sym=False, persona: str = "",
-                          kontekst: list | None = None) -> str:
+                          kontekst: list | None = None, strumien=None, brak_mow: bool = True) -> str:
         g = self.grupy.get(gid)
         if not g:
             return "BRAK: nie ma takiej grupy."
@@ -258,7 +340,8 @@ class Lekki:
         msgs = (kontekst or []) + [{"role": "user", "content": prosba or wypowiedz or "?"}]
         akcje = []
         for _ in range(4):
-            d = await self._api(system, msgs, narz, 600)
+            f = Filtr(strumien, brak_mow) if (strumien and persona) else None
+            d = await self._api_s(system, msgs, narz, 600, f)
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
@@ -304,7 +387,7 @@ class Lekki:
         traf = {gid for gid, g in (self.cfg.get("grupy") or {}).items() if gid in self.grupy and any(x in w for x in g.get("slowa", []))}
         return traf.pop() if len(traf) == 1 else None
 
-    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False) -> str:
+    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False, strumien=None) -> str:
         """tekst = wypowiedz z prefiksami kanalu; wypowiedz = surowe slowa uzytkownika (do bramek 'wprost')."""
         if not self.klucz:
             return "Nie mam klucza do swojego mózgu, więc nic nie powiem z sensem."
@@ -327,12 +410,13 @@ class Lekki:
                 ostatnia_z = self.zapowiedz([gid])
                 zapowiedzi.append(asyncio.create_task(mow(ostatnia_z)))
             uzyte.append(f"skrot_{gid}")
-            mowa = await self.specjalista(gid, tekst, wypowiedz, st, sym, persona=persona, kontekst=hist[-4:])
+            mowa = await self.specjalista(gid, tekst, wypowiedz, st, sym, persona=persona, kontekst=hist[-4:],
+                                          strumien=strumien, brak_mow=False)
             if self.ostatni_brak:  # skrot trafil zle albo grupa nie umie - jeszcze raz przez router
                 log.info("lekki: skrot %s -> BRAK, pytam router", gid)
                 gid, mowa = None, ""
         for runda in range(0 if gid else 3):
-            d = await self._api(system, msgs, self.narzedzia_routera(), 700)
+            d = await self._api_s(system, msgs, self.narzedzia_routera(), 700, Filtr(strumien) if strumien else None)
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
@@ -349,7 +433,7 @@ class Lekki:
                 b = uzycia[0]
                 uzyte.append(b["name"])
                 mowa = await self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""),
-                                              wypowiedz, st, sym, persona=persona)
+                                              wypowiedz, st, sym, persona=persona, strumien=strumien)
                 break
             wyniki = await asyncio.gather(*[
                 self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""), wypowiedz, st, sym)
