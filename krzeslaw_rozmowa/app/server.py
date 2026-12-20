@@ -46,6 +46,7 @@ TTS_MODEL = O.get("tts_model", "eleven_v4_turbo")
 STT_MODEL = O.get("stt_model", "scribe_v2_realtime")
 STT_SILENCE = float(O.get("stt_silence_s", 0.6))
 PARTIAL_DOMKNIJ_S = float(O.get("partial_domknij_s", 1.4))
+AUDIO_LEAD_S = float(O.get("audio_lead_s", 0.5))
 # 2026-12-20: firmware va_client (ReSpeaker) daje realnie 8 kHz (co druga probka) przy etykiecie 16 kHz -
 # zmierzone: F0 ~258 Hz, Scribe na 16k: "[przyspieszone rozmowy]", na 8k: poprawny tekst.
 MIC_RATE = int(O.get("mic_sample_rate", 8000))
@@ -226,14 +227,22 @@ class Urzadzenie:
         await self.tekst({"type": "phase", "value": wartosc, **extra})
 
     async def audio(self, pcm: bytes):
-        # PCM16 24 kHz mono = 48000 B/s; urzadzenie gra wolniej niz wysylamy, wiec liczymy koniec grania
-        teraz = time.monotonic()
-        self.gra_do = max(self.gra_do, teraz) + len(pcm) / 48000
-        async with self.wyslij_lock:
-            for i in range(0, len(pcm), FRAME):
+        # PCM16 24 kHz mono = 48000 B/s. Wysylamy najwyzej AUDIO_LEAD_S przed tym, co glosnik gra:
+        # firmware nie czysci bufora przy wejsciu w slowo, wiec przerwanie = przestajemy dosylac.
+        for i in range(0, len(pcm), FRAME):
+            if self.ws.closed:
+                return
+            ramka = pcm[i : i + FRAME]
+            teraz = time.monotonic()
+            zapas = self.gra_do - teraz
+            if zapas > AUDIO_LEAD_S:
+                await asyncio.sleep(zapas - AUDIO_LEAD_S)
+                teraz = time.monotonic()
+            self.gra_do = max(self.gra_do, teraz) + len(ramka) / 48000
+            async with self.wyslij_lock:
                 if self.ws.closed:
                     return
-                await self.ws.send_bytes(pcm[i : i + FRAME])
+                await self.ws.send_bytes(ramka)
 
     # --- STT ---
     async def stt_otworz(self):
@@ -452,6 +461,7 @@ class Urzadzenie:
 
     async def przerwij(self, seq=None):
         self.anuluj_pilnowanie()
+        self.gra_do = 0.0
         if self.odp_task and not self.odp_task.done():
             self.odp_task.cancel()
         if seq is not None:
