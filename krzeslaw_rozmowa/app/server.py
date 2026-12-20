@@ -363,6 +363,13 @@ class Urzadzenie:
     # --- odpowiedz ---
     async def odpowiedz(self, tekst: str):
         t0 = time.monotonic()
+        surowy = tekst
+        tekst = usun_klip(tekst)
+        if tekst != surowy:
+            log.info("%s: wyciety tekst zachety: %r -> %r", self.nazwa, surowy[:60], tekst[:60])
+        if len(tekst.strip(" .,!?-")) < 2:
+            log.info("%s: po wycieciu zachety nic nie zostalo - slucham dalej", self.nazwa)
+            return
         try:
             await self.faza_("thinking")
             if time.monotonic() - self.conv_ts > CONV_TTL_S:
@@ -421,7 +428,8 @@ class Urzadzenie:
             k = (k + 1) % len(KLIPY)
         self.ostatni_klip = k
         pcm = wzmocnij(KLIPY[k], wzmocnienie_db() - KLIP_BAZA_DB)
-        self.ignoruj_mic_do = time.monotonic() + len(pcm) / 48000 + 0.35
+        # 2026-12-20: mikrofon NIE jest wycinany w trakcie klipu (ludzie mowia od razu po slowie
+        # wybudzenia); echo klipu tlumi AEC XVF3800, a tekst klipu wycina usun_klip().
         await self.audio(pcm)
 
     async def przerwij(self, seq=None):
@@ -492,7 +500,66 @@ async def zaladuj_klipy():
         pcm, _ = await proc.communicate()
         if pcm:
             KLIPY.append(pcm)
+            KLIPY_PLIKI.append(f)
     log.info("Klipy wybudzenia: %d z %d plikow (%s)", len(KLIPY), len(pliki), KLIPY_GLOB)
+
+
+KLIPY_PLIKI: list[str] = []
+KLIPY_TEKSTY: list[str] = []  # znormalizowane teksty zachet (do wyciecia z transkrypcji)
+KLIPY_CACHE = "/data/klipy_teksty.json"
+
+
+def _norm(t: str) -> str:
+    t = t.lower()
+    t = re.sub(r"[^\w\s]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def usun_klip(tekst: str) -> str:
+    n = _norm(tekst)
+    for k in sorted(KLIPY_TEKSTY, key=len, reverse=True):
+        if k and (n == k or n.startswith(k + " ")):
+            # usun z oryginalu tyle slow, ile ma zacheta
+            slowa = len(k.split())
+            czesci = tekst.split()
+            return " ".join(czesci[slowa:]).lstrip(" ,.!?-")
+    return tekst
+
+
+async def transkrybuj_klipy(app: web.Application):
+    global KLIPY_TEKSTY
+    cache = {}
+    try:
+        with open(KLIPY_CACHE) as f:
+            cache = json.load(f)
+    except Exception:  # noqa: BLE001
+        pass
+    zmiana = False
+    for plik in KLIPY_PLIKI:
+        if plik in cache:
+            continue
+        try:
+            dane = aiohttp.FormData()
+            dane.add_field("model_id", "scribe_v1")
+            dane.add_field("language_code", "pl")
+            with open(plik, "rb") as f:
+                dane.add_field("file", f.read(), filename=os.path.basename(plik))
+            async with app["http"].post(
+                "https://api.elevenlabs.io/v1/speech-to-text", data=dane, headers={"xi-api-key": EL_KEY}
+            ) as r:
+                j = await r.json(content_type=None)
+            cache[plik] = (j.get("text") or "").strip()
+            zmiana = True
+        except Exception as e:  # noqa: BLE001
+            log.warning("Transkrypcja klipu %s: %r", plik, e)
+    if zmiana:
+        try:
+            with open(KLIPY_CACHE, "w") as f:
+                json.dump(cache, f, ensure_ascii=False)
+        except Exception:  # noqa: BLE001
+            pass
+    KLIPY_TEKSTY = sorted({_norm(cache.get(p, "")) for p in KLIPY_PLIKI if cache.get(p)})
+    log.info("Teksty zachet: %d (np. %s)", len(KLIPY_TEKSTY), "; ".join(KLIPY_TEKSTY[:4]))
 
 
 def klucz_z_ha() -> str:
@@ -547,7 +614,12 @@ async def start(app: web.Application):
     app["http"] = aiohttp.ClientSession()
     app["ha"] = HA(app["http"])
     await zaladuj_klipy()
-    asyncio.create_task(autotest(app))
+
+    async def po_starcie():
+        await autotest(app)
+        await transkrybuj_klipy(app)
+
+    asyncio.create_task(po_starcie())
 
 
 async def stop(app: web.Application):
