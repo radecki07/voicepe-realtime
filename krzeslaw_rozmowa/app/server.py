@@ -56,6 +56,28 @@ TOKEN = O.get("device_token", "")
 FOLLOW_MS = int(O.get("follow_up_ms", 8000))
 GAIN_DB = float(O.get("gain_db", 0.0))
 BARGE_MIN_CHARS = int(O.get("barge_in_min_chars", 6))
+# 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
+KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.35))
+KONIEC_NIEPELNY_S = float(O.get("koniec_niepelny_s", 1.6))
+NIEDOKONCZONE = set(
+    "i a oraz ale że ze bo czy yy yyy eee ee em mmm no to w we na do z od dla po przy o u za "
+    "który która które którego jak gdzie kiedy czyli albo lub potem jeszcze też mi mnie "
+    "sprawdź powiedz zrób włącz wyłącz ustaw jest są może żeby aby niż jaki jaka jakie".split()
+)
+WYPELNIACZE = set("yy yyy eee ee em mmm hmm no aha".split())
+
+
+def wyglada_na_koniec(tekst: str) -> bool:
+    t = tekst.rstrip()
+    if t.endswith((",", "-", "…", "...")):
+        return False
+    slowa = _norm(t).split()
+    return not slowa or slowa[-1] not in NIEDOKONCZONE
+
+
+def same_wypelniacze(tekst: str) -> bool:
+    slowa = _norm(tekst).split()
+    return all(w in WYPELNIACZE for w in slowa)
 CONV_TTL_S = int(O.get("conversation_ttl_s", 300))
 HA_WS = os.environ.get("HA_WS", "ws://supervisor/core/websocket")
 def _token_supervisora() -> str:
@@ -218,18 +240,70 @@ class Urzadzenie:
         self.partial_task = None
         # 0.1.12: biezaca tura - zeby nie przerywac samego siebie powtorzonym partialem/commitem
         # i zeby dopowiedzenie (zanim Krzeslaw zaczal mowic) laczylo sie z poprzednim zdaniem
-        self.biezacy = ""  # tekst segmentu STT, na ktory teraz odpowiadamy
-        self.prefiks = ""  # dopowiedzenie doklejone z przerwanej tury
-        self.kontynuacja = ""  # do doklejenia przed nastepna wypowiedzia
+        self.segment = ""  # ostatni zamkniety segment STT (do wykrywania powtorek/rozszerzen)
+        self.segment_ts = 0.0
+        self.zebrane = ""  # zamkniete segmenty czekajace na koniec tury
+        self.odpal_task = None  # odliczanie konca tury
+        self.kolejka = ""  # dopowiedzenia zebrane, gdy agent juz mysli
+        self.mowa_ts = 0.0  # ostatni nowy partial (uzytkownik mowi)
         self.koniec_ts = 0.0
         self.po_klipie = False  # wycinanie tekstu zachety tylko w pierwszej wypowiedzi po wybudzeniu
 
     def ten_sam(self, tekst: str) -> bool:
-        aktywna = self.odp_task is not None and not self.odp_task.done()
-        if not aktywna and time.monotonic() - self.koniec_ts > 6:
-            return False  # po 6 s od konca tury to nowe pytanie, nawet jesli takie samo
-        n, b = _norm(tekst), _norm(self.biezacy)
+        """STT powtorzyl (calosc lub poczatek) segmentu, ktory juz zamknelismy."""
+        if time.monotonic() - self.segment_ts > 6:
+            return False
+        n, b = _norm(tekst), _norm(self.segment)
         return bool(b) and (n == b or b.startswith(n))
+
+    def reszta(self, tekst: str) -> str:
+        """Jesli STT rozszerzyl juz zamkniety segment, zwraca tylko nowa czesc."""
+        b = _norm(self.segment)
+        if b and time.monotonic() - self.segment_ts < 10 and _norm(tekst).startswith(b + " "):
+            return " ".join(tekst.split()[len(self.segment.split()):]).lstrip(" ,.!?-")
+        return tekst
+
+    def uzytkownik_mowi(self) -> bool:
+        aktywne = lambda t: t is not None and not t.done()  # noqa: E731
+        cisza = time.monotonic() - self.mowa_ts > 0.8
+        return aktywne(self.partial_task) or aktywne(self.odpal_task) or bool(self.zebrane) or not cisza
+
+    def anuluj_odpal(self):
+        if self.odpal_task and not self.odpal_task.done():
+            self.odpal_task.cancel()
+        self.odpal_task = None
+
+    def koniec_segmentu(self, tekst: str, zrodlo: str):
+        nowe = self.reszta(tekst)
+        self.segment, self.segment_ts = tekst, time.monotonic()
+        self.partial_txt = ""
+        if not nowe.strip(" .,!?-") or same_wypelniacze(nowe):
+            if not self.zebrane:
+                return
+        else:
+            self.zebrane = f"{self.zebrane} {nowe}".strip()
+        czekaj = KONIEC_PELNY_S if wyglada_na_koniec(self.zebrane) else KONIEC_NIEPELNY_S
+        log.info("%s: segment (%s, czekam %.2f s): %s", self.nazwa, zrodlo, czekaj, self.zebrane[:120])
+        self.anuluj_odpal()
+        self.odpal_task = asyncio.create_task(self._odpal_po(czekaj))
+
+    async def _odpal_po(self, czekaj: float):
+        try:
+            await asyncio.sleep(czekaj)
+        except asyncio.CancelledError:
+            return
+        tekst, self.zebrane = self.zebrane, ""
+        if not tekst:
+            return
+        if self.odp_task and not self.odp_task.done():
+            if not self.mowi:
+                self.kolejka = f"{self.kolejka} {tekst}".strip()
+                log.info("%s: dopowiedzenie do kolejki: %s", self.nazwa, tekst[:120])
+            else:
+                log.info("%s: krotki wtret w trakcie mowy - pomijam: %s", self.nazwa, tekst[:60])
+            return
+        log.info("%s: uslyszane: %s", self.nazwa, tekst)
+        self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
 
     async def tekst(self, d: dict):
         async with self.wyslij_lock:
@@ -327,16 +401,17 @@ class Urzadzenie:
                 if typ == "partial_transcript" and tekst:
                     self.d_partiale += 1
                     self.d_ostatni = tekst
+                    if self.ten_sam(tekst):
+                        continue  # powtorka zamknietego segmentu
+                    self.mowa_ts = time.monotonic()
                     await self.mowa_wykryta(tekst)
                     self.pilnuj_partiala(tekst)
                 elif typ.startswith("committed_transcript") and tekst and typ == "committed_transcript":
                     self.anuluj_pilnowanie()
                     if self.ten_sam(tekst):
-                        log.info("%s: commit tego samego, co juz obslugiwane - pomijam (%s)", self.nazwa, tekst[:40])
                         continue
-                    log.info("%s: uslyszane: %s", self.nazwa, tekst)
                     await self.mowa_wykryta(tekst, wymus=True)
-                    self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
+                    self.koniec_segmentu(tekst, "cisza")
                 elif typ in ("error", "auth_error", "quota_exceeded", "input_error") or typ.endswith("_error"):
                     log.warning("%s: STT %s", self.nazwa, d)
                     if typ in ("auth_error", "quota_exceeded") or "auth" in typ:
@@ -365,10 +440,7 @@ class Urzadzenie:
         self.partial_task = None
 
     def pilnuj_partiala(self, tekst: str):
-        if self.odp_task and not self.odp_task.done():
-            return
-        if self.ten_sam(tekst):
-            return
+        self.anuluj_odpal()  # uzytkownik dalej mowi - koniec tury odsuwa sie
         if tekst == self.partial_txt and self.partial_task and not self.partial_task.done():
             return
         self.partial_txt = tekst
@@ -380,37 +452,25 @@ class Urzadzenie:
             await asyncio.sleep(PARTIAL_DOMKNIJ_S)
         except asyncio.CancelledError:
             return
-        if self.odp_task and not self.odp_task.done():
-            return
-        log.info("%s: uslyszane (domkniete bez ciszy): %s", self.nazwa, tekst)
-        self.partial_txt = ""
-        self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
+        self.koniec_segmentu(tekst, "bez ciszy")
 
     async def mowa_wykryta(self, tekst: str, wymus: bool = False):
-        # wejscie w slowo: mowa w trakcie odpowiedzi
-        if self.odp_task and not self.odp_task.done():
-            if self.ten_sam(tekst):
-                return  # STT powtorzyl wypowiedz, na ktora wlasnie odpowiadamy
-            if len(tekst) < BARGE_MIN_CHARS and not wymus:
+        if self.mowi:
+            # Krzeslaw mowi - prawdziwe wejscie w slowo: milknie od razu, wypowiedz idzie jako nowa tura
+            nowe = self.reszta(tekst)
+            if len(nowe) < BARGE_MIN_CHARS and not wymus:
                 return
-            if not self.mowi:
-                # Krzeslaw jeszcze nic nie powiedzial = to dopowiedzenie, nie przerwanie
-                if _norm(tekst).startswith(_norm(self.biezacy)):
-                    self.kontynuacja = self.prefiks  # nowy tekst zawiera juz cale poprzednie zdanie
-                else:
-                    self.kontynuacja = f"{self.prefiks} {self.biezacy}".strip()
-                log.info("%s: dopowiedzenie (%s) - lacze z: %s", self.nazwa, tekst[:40], self.kontynuacja[:60])
-            else:
-                self.kontynuacja = ""
-                log.info("%s: wejscie w slowo (%s)", self.nazwa, tekst[:40])
-            self.odp_task.cancel()
-            # 0.1.11: odp_task=None od razu, zeby pilnuj_partiala() objal juz ten partial
-            # (cancel() konczy task dopiero w nastepnej iteracji petli)
+            log.info("%s: wejscie w slowo (%s)", self.nazwa, nowe[:40])
+            if self.odp_task and not self.odp_task.done():
+                self.odp_task.cancel()
             self.odp_task = None
             self.mowi = False
             self.gra_do = 0.0
+            self.kolejka = ""
             await self.faza_("listening")  # firmware na 'listening' czysci bufor glosnika
             return
+        if self.odp_task and not self.odp_task.done():
+            return  # agent mysli - dopowiedzenie zbiera sie w segmentach i trafi do kolejki
         if self.faza != "listening":
             await self.faza_("listening")
 
@@ -418,17 +478,11 @@ class Urzadzenie:
     async def odpowiedz(self, tekst: str):
         t0 = time.monotonic()
         surowy = tekst
-        self.biezacy = surowy
-        self.prefiks = self.kontynuacja
-        self.kontynuacja = ""
         if self.po_klipie:
             self.po_klipie = False
             tekst = usun_klip(tekst)
             if tekst != surowy:
                 log.info("%s: wyciety tekst zachety: %r -> %r", self.nazwa, surowy[:60], tekst[:60])
-        if self.prefiks:
-            tekst = f"{self.prefiks} {tekst}"
-            log.info("%s: pelna wypowiedz: %s", self.nazwa, tekst[:160])
         if len(tekst.strip(" .,!?-")) < 2:
             log.info("%s: po wycieciu zachety nic nie zostalo - slucham dalej", self.nazwa)
             return
@@ -436,9 +490,24 @@ class Urzadzenie:
             await self.faza_("thinking")
             if time.monotonic() - self.conv_ts > CONV_TTL_S:
                 self.conv_id = None
-            wynik = await self.app["ha"].rozmowa(tekst, self.conv_id, None)
-            self.conv_id = wynik.get("conversation_id") or self.conv_id
-            self.conv_ts = time.monotonic()
+            while True:
+                wynik = await self.app["ha"].rozmowa(tekst, self.conv_id, None)
+                self.conv_id = wynik.get("conversation_id") or self.conv_id
+                self.conv_ts = time.monotonic()
+                # kolejka: jesli uzytkownik cos dolozyl, ta odpowiedz nie jest czytana -
+                # dopowiedzenie idzie jako kolejna tura tej samej rozmowy, agent odpowiada lacznie
+                tw = time.monotonic()
+                while self.uzytkownik_mowi() and time.monotonic() - tw < 10:
+                    await asyncio.sleep(0.1)
+                if not self.kolejka:
+                    break
+                dop, self.kolejka = self.kolejka, ""
+                log.info("%s: agent odpowiedzial, ale jest dopowiedzenie - pytam ponownie: %s", self.nazwa, dop[:120])
+                tekst = (
+                    "(Dopowiedzenie do mojej poprzedniej wypowiedzi. Twojej poprzedniej odpowiedzi nie "
+                    "uslyszalem - odpowiedz jeszcze raz, lacznie na calosc. Nie wykonuj ponownie akcji, "
+                    f"ktore juz wykonales.) {dop}"
+                )
             mowa = (((wynik.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
             dalej = bool(wynik.get("continue_conversation"))
             t1 = time.monotonic()
@@ -505,7 +574,9 @@ class Urzadzenie:
         # nowym wybudzeniu / rozlaczeniu.
         if nowa_sesja:
             self.anuluj_pilnowanie()
-            self.biezacy = self.prefiks = self.kontynuacja = ""
+            self.anuluj_odpal()
+            self.segment = self.zebrane = self.kolejka = ""
+            self.segment_ts = 0.0
             self.po_klipie = False
         self.gra_do = 0.0
         if self.odp_task and not self.odp_task.done():
