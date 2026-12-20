@@ -255,7 +255,7 @@ class Lekki:
                  "input_schema": {"type": "object", "properties": {
                      "skrypt": {"type": "string"}, "zmienne": {"type": "object"},
                      "encja": {"type": "string"}, "usluga": {"type": "string"}, "dane": {"type": "object"}}}}]
-        msgs = (kontekst or []) + [{"role": "user", "content": prosba}]
+        msgs = (kontekst or []) + [{"role": "user", "content": prosba or wypowiedz or "?"}]
         akcje = []
         for _ in range(4):
             d = await self._api(system, msgs, narz, 600)
@@ -332,7 +332,7 @@ class Lekki:
                 log.info("lekki: skrot %s -> BRAK, pytam router", gid)
                 gid, mowa = None, ""
         for runda in range(0 if gid else 3):
-            d = await self._api(system, msgs, self.narzedzia_routera(), 400)
+            d = await self._api(system, msgs, self.narzedzia_routera(), 700)
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
