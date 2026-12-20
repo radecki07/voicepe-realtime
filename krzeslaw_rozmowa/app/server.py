@@ -102,6 +102,8 @@ def wyglada_na_koniec(tekst: str) -> bool:
     t = tekst.rstrip()
     if t.endswith((",", "-", "…", "...")):
         return False
+    if t.endswith(("?", "!")):  # 0.1.33: pytanie/wykrzyknik konczy wypowiedz ("czy slyszysz mnie?" czekalo 1,6 s)
+        return True
     slowa = _norm(t).split()
     return not slowa or slowa[-1] not in NIEDOKONCZONE
 
@@ -295,11 +297,11 @@ def _ton_zamkniecia() -> bytes:
     import math
 
     a = array.array("h")
-    for f, ms in ((880, 90), (660, 120)):
+    for f, ms in ((880, 120), (660, 170)):
         n = 24000 * ms // 1000
         for i in range(n):
             obw = min(1.0, i / 240, (n - i) / 480)
-            a.append(int(0.22 * 32767 * obw * math.sin(2 * math.pi * f * i / 24000)))
+            a.append(int(0.6 * 32767 * obw * math.sin(2 * math.pi * f * i / 24000)))  # 0.1.33: glosniej (bylo 0.22)
     return a.tobytes()
 
 
@@ -720,6 +722,13 @@ class Urzadzenie:
             # Krzeslaw mowi - prawdziwe wejscie w slowo: milknie od razu, wypowiedz idzie jako nowa tura
             nowe = self.reszta(tekst)
             stop = any(w in STOPY for w in _norm(nowe).split())
+            # 0.1.33: sciszanie juz przy glosie ponad GATE_DB (Radek z dalszej czesci kuchni nie przekraczal -22 dB
+            # i Krzeslaw sie nie sciszal, log 18:51); samo przerwanie mowy dalej wymaga mocnego glosu (BARGE_DB)
+            if (nowe.strip(" .,!?-") and not self.to_echo(nowe)
+                    and self.glos_blisko(time.monotonic() - 1.25, 2, slabe=True)):
+                if time.monotonic() >= self.przycisz_do:
+                    log.info("%s: ktos mowi - przyciszam (%s)", self.nazwa, nowe[:40])
+                self.przycisz_do = time.monotonic() + DUCK_HOLD_S
             if not self.glos_blisko(time.monotonic() - 1.25, 1 if stop else 2):
                 if time.monotonic() - self.cichy_log > 3:
                     self.cichy_log = time.monotonic()
