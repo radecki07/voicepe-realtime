@@ -66,6 +66,13 @@ PREFIKS_DALEJ = (
     "ktos mowi do kogos innego - domownicy miedzy soba, rozmowa telefoniczna, telewizor, inny asystent glosowy - "
     "albo to samo potakniecie typu dobrze, ok, mhm. W razie watpliwosci odpowiadaj. W tym kanale nie pytasz \"Czy to do mnie?\" i nie odpowiadasz \"Mhm.\" - zamiast tego [cisza].) "
 )
+# 0.1.22: transkrypcja na zywo bywa krzywa - agent ma odczytac sens po podobnym brzmieniu (bez dodatkowego modelu)
+PREFIKS_STT = (
+    "(Tekst z automatycznego rozpoznawania mowy - bywa przekrecony. Gdy cos brzmi bez sensu, odczytaj to, co "
+    "rozmowca najpewniej powiedzial, po podobnym brzmieniu i kontekscie; slowa domowe: Krzeslaw (bywa Krzysztof), "
+    "Krystyna, Erwan, Jadzia, Radek, Irmina, Leo/Leonard, Teo/Teodor, choinka, brama, podlewanie, nawilzacz, "
+    "wentylacja, pompa ciepla, fotowoltaika, Sobieszewo. Gdy sensu nie da sie odczytac, popros krotko o powtorzenie.) "
+)
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
 KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.35))
 KONIEC_NIEPELNY_S = float(O.get("koniec_niepelny_s", 1.6))
@@ -628,7 +635,7 @@ class Urzadzenie:
             if time.monotonic() - self.conv_ts > CONV_TTL_S:
                 self.conv_id = None
             while True:
-                wynik = await self.app["ha"].rozmowa(tekst, self.conv_id, None)
+                wynik = await self.app["ha"].rozmowa(PREFIKS_STT + tekst, self.conv_id, None)
                 self.conv_id = wynik.get("conversation_id") or self.conv_id
                 self.conv_ts = time.monotonic()
                 # kolejka: jesli uzytkownik cos dolozyl, ta odpowiedz nie jest czytana -
