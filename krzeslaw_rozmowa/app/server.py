@@ -79,6 +79,9 @@ WYPELNIACZE = set("yy yyy eee ee em mmm hmm mhm yhm uhm no aha".split())
 # sciasza go o DUCK_DB; wraca do pelnej glosnosci po DUCK_HOLD_S ciszy, pelne wejscie w slowo = stop
 DUCK_DB = float(O.get("duck_db", -12.0))
 DUCK_HOLD_S = float(O.get("duck_hold_s", 1.2))
+# 0.1.19: bramka glosnosci - echo Krzeslawa w mikrofonie ma ok. -28..-40 dBFS, glos przy urzadzeniu -18..-26
+# (pomiar 20.12, bloki 0,25 s). Realtime STT przekreca echo tak, ze filtr slow go nie lapie.
+BARGE_DB = float(O.get("barge_db", -26.0))
 STOPY = set("stop czekaj cisza przestań dość wystarczy krzesław".split())
 
 
@@ -279,6 +282,10 @@ class Urzadzenie:
         self.echo_do = 0.0
         self.koniec_ts = 0.0
         self.po_wybudzeniu = False  # pierwsza tura po slowie wybudzenia nie jest filtrowana
+        self.blok_s2 = 0.0  # 0.1.19: energia mikrofonu w blokach 0,25 s
+        self.blok_n = 0
+        self.glosne: list[float] = []  # czasy blokow glosniejszych niz BARGE_DB
+        self.cichy_log = 0.0
         self.przycisz_do = 0.0  # 0.1.17: do kiedy Krzeslaw gra przyciszony
         self.g_akt = 1.0
         self.po_klipie = False  # wycinanie tekstu zachety tylko w pierwszej wypowiedzi po wybudzeniu
@@ -307,6 +314,25 @@ class Urzadzenie:
             self.odpal_task.cancel()
         self.odpal_task = None
 
+    def _energia(self, pcm: bytes):
+        import array
+        import math
+
+        a = array.array("h")
+        a.frombytes(pcm[: len(pcm) // 2 * 2])
+        self.blok_s2 += sum(v * v for v in a)
+        self.blok_n += len(a)
+        if self.blok_n >= MIC_RATE // 4:
+            rms = (self.blok_s2 / self.blok_n) ** 0.5
+            self.blok_s2, self.blok_n = 0.0, 0
+            if rms > 0 and 20 * math.log10(rms / 32768) > BARGE_DB:
+                t = time.monotonic()
+                self.glosne = [x for x in self.glosne if t - x < 15] + [t]
+
+    def glos_blisko(self, od: float, ile: int = 2) -> bool:
+        """Czy od chwili od mikrofon mial co najmniej ile glosnych blokow (czlowiek przy urzadzeniu, nie echo)."""
+        return sum(1 for x in self.glosne if x >= od) >= ile
+
     def to_echo(self, tekst: str) -> bool:
         if not self.krz_tekst or not (self.mowi or time.monotonic() < self.echo_do):
             return False
@@ -325,6 +351,12 @@ class Urzadzenie:
         return sum(trafione) / len(slowa) >= 0.5
 
     def koniec_segmentu(self, tekst: str, zrodlo: str):
+        teraz = time.monotonic()
+        if (self.mowi or teraz < self.echo_do) and not self.glos_blisko(max(self.segment_ts, teraz - 8)):
+            log.info("%s: cichy glos w trakcie/tuz po mowie (echo) - pomijam: %s", self.nazwa, tekst[:80])
+            self.segment, self.segment_ts = tekst, teraz
+            self.partial_txt = ""
+            return
         if self.to_echo(self.reszta(tekst)):
             log.info("%s: echo wlasnego glosu - pomijam: %s", self.nazwa, tekst[:80])
             self.segment, self.segment_ts = tekst, time.monotonic()
@@ -424,6 +456,7 @@ class Urzadzenie:
         self.stt = None
 
     async def stt_wyslij(self, pcm: bytes):
+        self._energia(pcm)
         if time.monotonic() < self.ignoruj_mic_do:
             return  # gra klip wybudzenia - nie karm STT wlasnym glosem
         if self.otwiera or self.stt is None or self.stt.closed:
@@ -522,6 +555,12 @@ class Urzadzenie:
         if self.mowi:
             # Krzeslaw mowi - prawdziwe wejscie w slowo: milknie od razu, wypowiedz idzie jako nowa tura
             nowe = self.reszta(tekst)
+            stop = any(w in STOPY for w in _norm(nowe).split())
+            if not self.glos_blisko(time.monotonic() - 1.25, 1 if stop else 2):
+                if time.monotonic() - self.cichy_log > 3:
+                    self.cichy_log = time.monotonic()
+                    log.info("%s: cichy glos w trakcie mowy (echo) - nie przerywam: %s", self.nazwa, nowe[:40])
+                return
             if nowe.strip(" .,!?-") and not self.to_echo(nowe):
                 if time.monotonic() >= self.przycisz_do:
                     log.info("%s: ktos mowi - przyciszam (%s)", self.nazwa, nowe[:40])
