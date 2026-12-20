@@ -178,7 +178,7 @@ class Lekki:
         slowa = (self.cfg.get("wprost") or {}).get(eid)
         return not slowa or any(s in _bez_ogonkow(wypowiedz) for s in slowa)
 
-    async def _wykonaj(self, g, gid, wej, wypowiedz) -> str:
+    async def _wykonaj(self, g, gid, wej, wypowiedz, sym=False) -> str:
         ha = self.app["ha"]
         if "skrypt" in wej:
             eid = wej["skrypt"] if wej["skrypt"].startswith("script.") else f"script.{wej['skrypt']}"
@@ -188,6 +188,8 @@ class Lekki:
                 return "ODMOWA: ta akcja wymaga wyraźnego polecenia użytkownika w tej wypowiedzi."
             dane = {"type": "call_service", "domain": "script", "service": eid.split(".", 1)[1],
                     "service_data": wej.get("zmienne") or {}, "return_response": True}
+            if sym:
+                return f"OK (symulacja - nie uruchomiono {eid})"
             try:
                 w = await ha.komenda(dane, timeout=45)
             except RuntimeError as e:
@@ -206,10 +208,12 @@ class Lekki:
                 "target": {"entity_id": eid}}
         if dom == "todo" and usl == "get_items":
             dane["return_response"] = True
+        if sym:
+            return f"OK (symulacja - nie wykonano {usl} na {eid})"
         w = await ha.komenda(dane, timeout=20)
         return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
 
-    async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict) -> str:
+    async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict, sym=False) -> str:
         g = self.grupy.get(gid)
         if not g:
             return "BRAK: nie ma takiej grupy."
@@ -249,7 +253,7 @@ class Lekki:
             wyniki = []
             for b in uzycia:
                 try:
-                    w = await self._wykonaj(g, gid, b.get("input") or {}, wypowiedz)
+                    w = await self._wykonaj(g, gid, b.get("input") or {}, wypowiedz, sym)
                 except Exception as e:  # noqa: BLE001
                     w = f"BLAD: {e}"[:300]
                 akcje.append(f"{json.dumps(b.get('input'), ensure_ascii=False)[:120]} -> {w[:80]}")
@@ -258,7 +262,7 @@ class Lekki:
         odp = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip() or "BRAK: brak odpowiedzi."
         log.info("lekki[%s] %.2f s: %r -> %s%s", gid, time.monotonic() - t0, prosba[:80], odp[:140],
                  f" | akcje: {akcje}" if akcje else "")
-        if odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje):
+        if not sym and (odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje)):
             self._brak(gid, wypowiedz, prosba, odp, akcje)
         return odp
 
@@ -278,7 +282,7 @@ class Lekki:
             return ""
         return "Sprawdzam " + (z[0] if len(z) == 1 else ", ".join(z[:-1]) + " i " + z[-1]) + "."
 
-    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None) -> str:
+    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False) -> str:
         """tekst = wypowiedz z prefiksami kanalu; wypowiedz = surowe slowa uzytkownika (do bramek 'wprost')."""
         if not self.klucz:
             return "Nie mam klucza do swojego mózgu, więc nic nie powiem z sensem."
@@ -305,7 +309,7 @@ class Lekki:
                     await mow(z)
                 zapowiedzi.append(asyncio.create_task(_po_kolei()))  # gra rownolegle ze specjalistami
             wyniki = await asyncio.gather(*[
-                self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""), wypowiedz, st)
+                self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""), wypowiedz, st, sym)
                 for b in uzycia], return_exceptions=True)
             uzyte += [b["name"] for b in uzycia]
             msgs.append({"role": "user", "content": [

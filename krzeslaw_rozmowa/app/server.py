@@ -1016,6 +1016,24 @@ async def stop(app: web.Application):
     await app["http"].close()
 
 
+async def test_lekki(request: web.Request):
+    """0.1.25 debug: GET /lekki?q=... - tura lekkiego Krzeslawa na sucho (akcje tylko symulowane, bez glosu)."""
+    q = request.query.get("q", "")
+    if not q or "lekki" not in request.app:
+        return web.json_response({"blad": "brak q albo lekkiego Krzeslawa"}, status=400)
+    zap: list[str] = []
+
+    async def mow(t):
+        zap.append(t)
+
+    t0 = time.monotonic()
+    try:
+        odp = await request.app["lekki"].tura(PREFIKS_STT + q, q, [], mow, sym=True)
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"blad": repr(e)[:300]}, status=500)
+    return web.json_response({"q": q, "zapowiedzi": zap, "odpowiedz": odp, "czas_s": round(time.monotonic() - t0, 2)})
+
+
 def main():
     if not EL_KEY:
         log.error("Brak elevenlabs_api_key w konfiguracji dodatku")
@@ -1024,6 +1042,7 @@ def main():
     app.on_cleanup.append(stop)
     app.router.add_get("/", ws_urzadzenia)
     app.router.add_get("/ws", ws_urzadzenia)
+    app.router.add_get("/lekki", test_lekki)
     web.run_app(app, port=PORT, access_log=None)
 
 

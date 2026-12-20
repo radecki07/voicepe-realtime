@@ -1,5 +1,5 @@
 name: Krzesław — ciągła rozmowa
-version: "0.1.24"
+version: "0.1.25"
 slug: krzeslaw_rozmowa
 description: Narcyzowa 87 (D-VOI-CIAGLA) - ciagla rozmowa z Krzeslawem na ReSpeakerze. STT ElevenLabs Scribe realtime -> agent rozmowy HA (Claude) albo lekki Krzeslaw (router + specjalisci) -> ElevenLabs TTS, z wchodzeniem w slowo.
 url: https://github.com/radecki07/voicepe-realtime
