@@ -57,10 +57,14 @@ FOLLOW_MS = int(O.get("follow_up_ms", 8000))
 GAIN_DB = float(O.get("gain_db", 0.0))
 BARGE_MIN_CHARS = int(O.get("barge_in_min_chars", 6))
 # 0.1.16: tury bez slowa wybudzenia (okno kontynuacji) - agent ocenia, czy to do niego
+# 0.1.18: domyslnie odpowiada; [cisza] tylko przy wyraznej rozmowie z kims innym (0.1.16 byl za ostry)
 PREFIKS_DALEJ = (
-    "(Ciagla rozmowa w kuchni: to zdanie mikrofon zlapal po Twojej poprzedniej odpowiedzi, bez slowa "
-    "wybudzenia. Jesli nie jest skierowane do Ciebie - rozmowa domownikow miedzy soba, telefon, telewizor, "
-    "inny asystent glosowy, przypadkowe slowa - odpowiedz wylacznie: [cisza]) "
+    "(Ciagla rozmowa w kuchni, zdanie bez slowa wybudzenia. Domyslnie jest do Ciebie - odpowiedz normalnie. "
+    "Do Ciebie jest zawsze: polecenie lub pytanie w drugiej osobie (powiedz, poczekaj, sluchaj, zrob, mow), "
+    "dalszy ciag tematu Twojej poprzedniej odpowiedzi, zwrot po imieniu lub cos podobnego do imienia Krzeslaw "
+    "(rozpoznawanie mowy myli je np. z Krzysztof). Odpowiedz wylacznie: [cisza] TYLKO gdy wyraznie widac, ze "
+    "ktos mowi do kogos innego - domownicy miedzy soba, rozmowa telefoniczna, telewizor, inny asystent glosowy - "
+    "albo to samo potakniecie typu dobrze, ok, mhm. W razie watpliwosci odpowiadaj.) "
 )
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
 KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.35))
@@ -310,9 +314,15 @@ class Urzadzenie:
         if not slowa:
             return False
         ref = set(_norm(self.krz_tekst).split())
+
+        def jest(w: str, ostatnie: bool) -> bool:
+            # 0.1.18: ostatnie slowo partiala bywa urwane ("Sł" z "Słyszę") - poczatek slowa tez jest echem
+            return w in ref or (ostatnie and len(w) >= 2 and any(x.startswith(w) for x in ref))
+
+        trafione = [jest(w, i == len(slowa) - 1) for i, w in enumerate(slowa)]
         if len(slowa) <= 2:
-            return all(w in ref for w in slowa) and not any(w in STOPY for w in slowa)
-        return sum(w in ref for w in slowa) / len(slowa) >= 0.5
+            return all(trafione) and not any(w in STOPY for w in slowa)
+        return sum(trafione) / len(slowa) >= 0.5
 
     def koniec_segmentu(self, tekst: str, zrodlo: str):
         if self.to_echo(self.reszta(tekst)):
