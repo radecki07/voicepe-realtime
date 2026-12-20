@@ -98,9 +98,14 @@ BARGE_DB = float(O.get("barge_db", -22.0))
 GATE_DB = float(O.get("gate_db", -30.0))
 # 0.1.34: odcisk glosu - wzorzec z pierwszej wypowiedzi po wybudzeniu; obcy glos (dziecko, tlo) jest pomijany,
 # glos wywolujacego scisza/przerywa Krzeslawa nawet z dalszej czesci kuchni. Progi: cosinus CAM++.
-ODCISK_ODRZUC = float(O.get("odcisk_odrzuc", 0.25))  # ponizej - inny mowca (przy >= 1,2 s mowy i >= 3 slowach)
-ODCISK_TEN_SAM = float(O.get("odcisk_ten_sam", 0.45))
-ODCISK_KRZ = float(O.get("odcisk_krz", 0.5))  # podobienstwo do glosu Krzeslawa (zachety) - echo  # powyzej - na pewno wywolujacy (sciszanie / przerwanie)
+ODCISK_ODRZUC = float(O.get("odcisk_odrzuc", 0.15))  # ponizej - inny mowca (przy >= 1,2 s mowy i >= 3 slowach)
+ODCISK_TEN_SAM = float(O.get("odcisk_ten_sam", 0.33))
+ODCISK_KRZ = float(O.get("odcisk_krz", 0.30))
+# 0.1.35: wzorzec Krzeslawa uczony z echa w mikrofonie ReSpeakera (czysty glos zachet nie pasowal: 0,24-0,28);
+# pomiar 19:09: echo Krzeslawa 0,35-0,53, Radek 0,20 (do wzorca echa), Radek-Radek 0,41
+PLIK_KRZ = "/homeassistant/scripts_python/krzeslaw_odcisk_krz.json"
+ODCISK_KRZ_PEWNY = float(O.get("odcisk_krz_pewny", 0.45))  # po mowie: pomijamy segment tylko przy pewnym echu
+ODCISK_WZORZEC_MAX_KRZ = 0.25  # wzorca wywolujacego nie bierzemy z fragmentu podobnego do Krzeslawa  # podobienstwo do glosu Krzeslawa (zachety) - echo  # powyzej - na pewno wywolujacy (sciszanie / przerwanie)
 STOPY = set("stop czekaj poczekaj zaczekaj cisza przestań dość wystarczy krzesław".split())
 
 
@@ -426,7 +431,10 @@ class Urzadzenie:
         self.mic_ring_t = 0.0  # czas konca bufora
         self.seg_od: float | None = None  # poczatek biezacego segmentu mowy
         self.odcisk_ref = None  # wzorzec glosu wywolujacego (sesja)
-        self.sim_ost = (0.0, None)  # (czas, podobienstwo) ostatniego pomiaru w trakcie mowy Krzeslawa
+        self.sim_ost = (0.0, None)
+        self.sk_ost = None  # 0.1.35: podobienstwo ostatniego okna do glosu Krzeslawa
+        self.duck_task = None
+        self.duck_log = 0.0  # (czas, podobienstwo) ostatniego pomiaru w trakcie mowy Krzeslawa
         self.cichy_log = 0.0
         self.przycisz_do = 0.0  # 0.1.17: do kiedy Krzeslaw gra przyciszony
         self.g_akt = 1.0
@@ -475,8 +483,10 @@ class Urzadzenie:
             return None, None
         krz = self.app.get("odcisk_krz")
         sim = od.podobne(self.odcisk_ref, v) if self.odcisk_ref is not None else None
+        self.sk_ost = None
         if krz is not None:
             sk = od.podobne(krz, v)
+            self.sk_ost = sk
             if sk >= ODCISK_KRZ and (sim is None or sk > sim + 0.1):
                 return -1.0, None  # 0.1.34: to Krzeslaw (echo) - nigdy nie wzorzec, nigdy nie przerywa
         return sim, v
@@ -502,9 +512,57 @@ class Urzadzenie:
                 # 0.1.20: sciszanie od samego glosu (jak tryb rozmowy Claude), bez czekania na tekst STT:
                 # dwa glosne bloki pod rzad albo jeden wyraznie glosny
                 if self.mowi and (db > BARGE_DB + 3 or self.glos_blisko(t - 0.6, 2)):
-                    if t >= self.przycisz_do:
-                        log.info("%s: glos przy urzadzeniu (%.0f dB) - przyciszam", self.nazwa, db)
-                    self.przycisz_do = t + DUCK_HOLD_S
+                    if self.app.get("odcisk_krz") is not None and getattr(self.app.get("odcisk"), "dziala", False):
+                        # 0.1.35: echo Krzeslawa dochodzi do -9 dB (19:09) - najpierw odcisk, potem sciszanie
+                        if self.duck_task is None or self.duck_task.done():
+                            self.duck_task = asyncio.create_task(self._duck_spr(db))
+                    else:
+                        if t >= self.przycisz_do:
+                            log.info("%s: glos przy urzadzeniu (%.0f dB) - przyciszam", self.nazwa, db)
+                        self.przycisz_do = t + DUCK_HOLD_S
+
+    async def _duck_spr(self, db: float):
+        """0.1.35: glosny dzwiek w trakcie mowy - przyciszyc tylko, gdy to nie echo samego Krzeslawa."""
+        t = time.monotonic()
+        try:
+            sim, _ = await asyncio.to_thread(self.odcisk_ocen, self.okno_mic(t - 1.0, t))
+        except Exception:  # noqa: BLE001
+            sim = None
+        teraz = time.monotonic()
+        if sim == -1.0:
+            if teraz - self.duck_log > 3:
+                self.duck_log = teraz
+                log.info("%s: glosno (%.0f dB), ale to echo Krzeslawa (odcisk %.2f) - nie przyciszam",
+                         self.nazwa, db, self.sk_ost or 0.0)
+            return
+        if teraz >= self.przycisz_do:
+            log.info("%s: glos przy urzadzeniu (%.0f dB, Krzeslaw %s) - przyciszam", self.nazwa, db,
+                     "-" if self.sk_ost is None else f"{self.sk_ost:.2f}")
+        self.przycisz_do = teraz + DUCK_HOLD_S
+
+    def _ucz_krz(self, seg_od: float | None, teraz: float):
+        """0.1.35: segment uznany za echo po tekscie - dolicz jego dzwiek do wzorca glosu Krzeslawa (z mikrofonu)."""
+        od, krz = self.app.get("odcisk"), self.app.get("odcisk_krz")
+        if od is None or not od.dziala or krz is None:
+            return
+        pcm = self.okno_mic(max(seg_od if seg_od is not None else teraz - 3.0, teraz - 4.0), teraz)
+        if len(pcm) < MIC_RATE * 2 * 0.8:
+            return
+
+        def licz():
+            v = od.wektor(pcm, MIC_RATE)
+            if v is None:
+                return
+            sk = od.podobne(krz, v)
+            if sk < 0.15:
+                return  # pewnie ktos mowil razem z echem - nie psujemy wzorca
+            self.app["odcisk_krz"] = od.dolicz(self.app["odcisk_krz"], v, 0.1)
+            self.app["odcisk_krz_n"] = self.app.get("odcisk_krz_n", 0) + 1
+            log.info("%s: wzorzec Krzeslawa doliczony z echa (%.2f, %d)", self.nazwa, sk, self.app["odcisk_krz_n"])
+            if self.app["odcisk_krz_n"] % 3 == 0:
+                zapisz_odcisk_krz(self.app["odcisk_krz"])
+
+        asyncio.create_task(asyncio.to_thread(licz))
 
     def glos_blisko(self, od: float, ile: int = 2, slabe: bool = False) -> bool:
         """Czy od chwili od mikrofon mial co najmniej ile glosnych blokow (czlowiek przy urzadzeniu, nie echo)."""
@@ -541,6 +599,7 @@ class Urzadzenie:
             return
         if self.to_echo(self.reszta(tekst)):
             log.info("%s: echo wlasnego glosu - pomijam: %s", self.nazwa, tekst[:80])
+            self._ucz_krz(seg_od, teraz)
             self.segment, self.segment_ts = tekst, time.monotonic()
             self.partial_txt = ""
             return
@@ -568,22 +627,41 @@ class Urzadzenie:
         sek = len(pcm) / (MIC_RATE * 2)
         sim, v = self.odcisk_ocen(pcm)
         if sim == -1.0:
-            log.info("%s: glos Krzeslawa (echo, odcisk) - pomijam: %s", self.nazwa, tekst[:80])
-            return True
+            # 0.1.35: po mowie odrzucamy tylko pewne echo - segment bywa mieszany (19:09: "Hej, Krzysztof" Radka
+            # + zacheta "Jestem." dalo 0,35); niepewne rozstrzyga filtr tekstu, a wzorca z niego nie bierzemy
+            if (self.sk_ost or 0.0) >= ODCISK_KRZ_PEWNY:
+                log.info("%s: glos Krzeslawa (echo, odcisk %.2f) - pomijam: %s", self.nazwa, self.sk_ost, tekst[:80])
+                return True
+            log.info("%s: odcisk podobny do Krzeslawa (%.2f) - nie ustawiam wzorca: %s", self.nazwa,
+                     self.sk_ost or 0.0, tekst[:60])
+            return False
         if v is None:
             return False
         slowa = _norm(tekst).split()
         if self.odcisk_ref is None:
-            if sek >= 1.0 and not self.mowi:
-                self.odcisk_ref = v
-                log.info("%s: odcisk glosu ustawiony (%.1f s): %s", self.nazwa, sek, tekst[:60])
+            # 0.1.35: 19:09 wzorzec dwa razy wzial sie z zachety Krzeslawa ("Słucham?", "Jestem.") -
+            # okno od konca grania + 0,8 s (strumien mikrofonu bywa opozniony) i nic podobnego do Krzeslawa
+            pcm2 = self.okno_mic(max(od_t, self.gra_do + 0.8), teraz)
+            sek2 = len(pcm2) / (MIC_RATE * 2)
+            if sek2 >= 1.0 and not self.mowi:
+                sim2, v2 = self.odcisk_ocen(pcm2)
+                if v2 is None:
+                    return False
+                if self.sk_ost is not None and self.sk_ost >= ODCISK_WZORZEC_MAX_KRZ:
+                    log.info("%s: fragment podobny do Krzeslawa (%.2f) - nie ustawiam wzorca: %s",
+                             self.nazwa, self.sk_ost, tekst[:60])
+                    return False
+                self.odcisk_ref = v2
+                log.info("%s: odcisk glosu ustawiony (%.1f s, Krzeslaw %s): %s", self.nazwa, sek2,
+                         "-" if self.sk_ost is None else f"{self.sk_ost:.2f}", tekst[:60])
             return False
         stop = any(w in STOPY for w in slowa)
-        log.info("%s: odcisk %.2f (%.1f s): %s", self.nazwa, sim, sek, tekst[:60])
+        log.info("%s: odcisk %.2f, Krzeslaw %s (%.1f s): %s", self.nazwa, sim,
+                 "-" if self.sk_ost is None else f"{self.sk_ost:.2f}", sek, tekst[:60])
         if sim < ODCISK_ODRZUC and sek >= 1.2 and len(slowa) >= 3 and not stop:
             log.info("%s: inny glos (odcisk %.2f) - pomijam: %s", self.nazwa, sim, tekst[:80])
             return True
-        if sim >= 0.5 and not self.mowi:
+        if sim >= 0.45 and not self.mowi:
             self.odcisk_ref = od.dolicz(self.odcisk_ref, v)
         return False
 
@@ -802,13 +880,13 @@ class Urzadzenie:
             # 0.1.34: odcisk glosu - ostatnie 1,2 s mikrofonu porownane ze wzorcem wywolujacego (co 0,3 s)
             teraz = time.monotonic()
             sim = None
-            if self.odcisk_ref is not None and nowe.strip(" .,!?-"):
+            if (self.odcisk_ref is not None or self.app.get("odcisk_krz") is not None) and nowe.strip(" .,!?-"):
                 if teraz - self.sim_ost[0] > 0.3:
                     sim, _ = await asyncio.to_thread(self.odcisk_ocen, self.okno_mic(teraz - 1.2, teraz))
                     self.sim_ost = (teraz, sim)
                 else:
                     sim = self.sim_ost[1]
-            if sim == -1.0:
+            if sim == -1.0 and not stop:
                 return  # 0.1.34: w mikrofonie slychac samego Krzeslawa (echo) - nie sciszac, nie przerywac
             ten_sam = sim is not None and sim >= ODCISK_TEN_SAM
             # 0.1.33: sciszanie juz przy glosie ponad GATE_DB (Radek z dalszej czesci kuchni nie przekraczal -22 dB
@@ -1068,6 +1146,31 @@ async def ws_urzadzenia(request: web.Request):
     return ws
 
 
+def wczytaj_odcisk_krz():
+    """0.1.35: wzorzec glosu Krzeslawa nauczony z echa w mikrofonie (plik przezywa restart)."""
+    try:
+        import numpy as np
+
+        with open(PLIK_KRZ, encoding="utf-8") as f:
+            v = np.array(json.load(f)["wektor"], dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        return v / n if v.size == 512 and n > 0 else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def zapisz_odcisk_krz(v):
+    try:
+        tmp = PLIK_KRZ + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"zrodlo": "echo z mikrofonu ReSpeakera (uczone na biezaco)",
+                       "zapis": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "wektor": [round(float(x), 5) for x in v]}, f)
+        os.replace(tmp, PLIK_KRZ)
+    except OSError as e:
+        log.warning("Zapis wzorca Krzeslawa: %r", e)
+
+
 def odcisk_krzeslawa(od):
     """0.1.34: wzorzec glosu Krzeslawa z zachet wybudzenia (PCM 24 kHz -> 16 kHz), do odsiewania echa."""
     import numpy as np
@@ -1240,8 +1343,12 @@ async def start(app: web.Application):
     try:
         app["odcisk"] = await asyncio.to_thread(Odcisk)
         if app["odcisk"].dziala and KLIPY:
-            app["odcisk_krz"] = await asyncio.to_thread(odcisk_krzeslawa, app["odcisk"])
-            log.info("Odcisk glosu Krzeslawa z %d zachet: %s", len(KLIPY), "gotowy" if app["odcisk_krz"] is not None else "brak")
+            app["odcisk_krz"] = wczytaj_odcisk_krz()
+            if app["odcisk_krz"] is not None:
+                log.info("Odcisk glosu Krzeslawa: z echa w mikrofonie (%s)", PLIK_KRZ)
+            else:
+                app["odcisk_krz"] = await asyncio.to_thread(odcisk_krzeslawa, app["odcisk"])
+                log.info("Odcisk glosu Krzeslawa z %d zachet: %s", len(KLIPY), "gotowy" if app["odcisk_krz"] is not None else "brak")
     except Exception as e:  # noqa: BLE001
         log.error("Odcisk glosu nie wystartowal: %r", e)
 
