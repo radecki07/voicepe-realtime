@@ -40,7 +40,7 @@ def _opcje() -> dict:
 
 
 O = _opcje()
-EL_KEY = O.get("elevenlabs_api_key", "")
+EL_KEY = (O.get("elevenlabs_api_key", "") or "").strip()
 VOICE = O.get("voice_id", "hIssydxXZ1WuDorjx6Ic")
 TTS_MODEL = O.get("tts_model", "eleven_v4_turbo")
 STT_MODEL = O.get("stt_model", "scribe_v2_realtime")
@@ -56,6 +56,9 @@ HA_WS = os.environ.get("HA_WS", "ws://supervisor/core/websocket")
 HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN") or O.get("ha_token", "")
 
 FRAME = 4800  # max bajtow PCM na ramke (protokol)
+KLIPY_GLOB = O.get("wake_clips_glob", "/homeassistant/esphome/sounds/krz_wake_*.flac")
+KLIPY: list[bytes] = []  # PCM16 24 kHz mono, zachety Krzeslawa po wybudzeniu
+STT_BLOKADA_S = 30.0
 _ZNACZNIKI = re.compile(r"\[[a-zA-Z _-]{2,30}\]")
 
 
@@ -156,6 +159,9 @@ class Urzadzenie:
         self.wyslij_lock = asyncio.Lock()
         self.bufor: list[bytes] = []  # mikrofon w czasie otwierania STT (zeby nie zgubic pierwszych slow)
         self.otwiera = False
+        self.stt_blokada_do = 0.0
+        self.ignoruj_mic_do = 0.0
+        self.ostatni_klip = -1
 
     async def tekst(self, d: dict):
         async with self.wyslij_lock:
@@ -176,6 +182,8 @@ class Urzadzenie:
     # --- STT ---
     async def stt_otworz(self):
         if (self.stt is not None and not self.stt.closed) or self.otwiera:
+            return
+        if time.monotonic() < self.stt_blokada_do:
             return
         self.otwiera = True
         url = (
@@ -199,6 +207,8 @@ class Urzadzenie:
         self.stt = None
 
     async def stt_wyslij(self, pcm: bytes):
+        if time.monotonic() < self.ignoruj_mic_do:
+            return  # gra klip wybudzenia - nie karm STT wlasnym glosem
         if self.otwiera or self.stt is None or self.stt.closed:
             if len(self.bufor) < 400:  # ok. 8 s przy ramkach 20 ms
                 self.bufor.append(pcm)
@@ -233,6 +243,9 @@ class Urzadzenie:
                     self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
                 elif typ in ("error", "auth_error", "quota_exceeded", "input_error") or typ.endswith("_error"):
                     log.warning("%s: STT %s", self.nazwa, d)
+                    if typ in ("auth_error", "quota_exceeded") or "auth" in typ:
+                        self.stt_blokada_do = time.monotonic() + STT_BLOKADA_S
+                        await self.tekst({"type": "error", "audible": True, "message": f"STT {typ}"})
         except Exception as e:  # noqa: BLE001
             log.warning("%s: STT czytanie: %r", self.nazwa, e)
         finally:
@@ -299,6 +312,19 @@ class Urzadzenie:
                     log.info("%s: pierwszy dzwiek po %.2f s od agenta", self.nazwa, time.monotonic() - t1)
                 await self.audio(wzmocnij(dane[:n]))
 
+    async def klip_wybudzenia(self):
+        if not KLIPY:
+            return
+        import random
+
+        k = random.randrange(len(KLIPY))
+        if k == self.ostatni_klip and len(KLIPY) > 1:
+            k = (k + 1) % len(KLIPY)
+        self.ostatni_klip = k
+        pcm = KLIPY[k]
+        self.ignoruj_mic_do = time.monotonic() + len(pcm) / 48000 + 0.35
+        await self.audio(pcm)
+
     async def przerwij(self, seq=None):
         if self.odp_task and not self.odp_task.done():
             self.odp_task.cancel()
@@ -341,6 +367,7 @@ async def ws_urzadzenia(request: web.Request):
                 if u.stt is None or u.stt.closed:
                     u.bufor = []
                 asyncio.create_task(u.stt_otworz())
+                asyncio.create_task(u.klip_wybudzenia())
                 await u.tekst({"type": "ack"})
             elif typ == "interrupt":
                 await u.przerwij(d.get("seq"))
@@ -353,9 +380,43 @@ async def ws_urzadzenia(request: web.Request):
     return ws
 
 
+async def zaladuj_klipy():
+    import glob
+
+    pliki = sorted(glob.glob(KLIPY_GLOB))
+    for f in pliki:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-loglevel", "error", "-i", f, "-ac", "1", "-ar", "24000", "-f", "s16le", "-",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        pcm, _ = await proc.communicate()
+        if pcm:
+            KLIPY.append(wzmocnij(pcm))
+    log.info("Klipy wybudzenia: %d z %d plikow (%s)", len(KLIPY), len(pliki), KLIPY_GLOB)
+
+
+async def autotest(app: web.Application):
+    h = {"xi-api-key": EL_KEY}
+    try:
+        async with app["http"].get("https://api.elevenlabs.io/v1/models", headers=h) as r:
+            log.info("Autotest ElevenLabs klucz (models): HTTP %s", r.status)
+        url = (
+            f"wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id={STT_MODEL}"
+            "&audio_format=pcm_16000&language_code=pl&commit_strategy=vad"
+        )
+        ws = await app["http"].ws_connect(url, headers=h)
+        m = await asyncio.wait_for(ws.receive(), 5)
+        log.info("Autotest STT: %s", str(m.data)[:200])
+        await ws.close()
+    except Exception as e:  # noqa: BLE001
+        log.warning("Autotest: %r", e)
+
+
 async def start(app: web.Application):
     app["http"] = aiohttp.ClientSession()
     app["ha"] = HA(app["http"])
+    await zaladuj_klipy()
+    asyncio.create_task(autotest(app))
 
 
 async def stop(app: web.Application):
