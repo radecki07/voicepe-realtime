@@ -91,6 +91,7 @@ class Lekki:
         self.skrypty_opis: dict[str, str] = {}
         self.ts_mapy = 0.0
         self.sym_akcje: list[str] = []  # tylko test na sucho (/lekki)
+        self.ostatni_brak = False
         log.info("lekki: model %s, klucz Anthropic %s", self.model, f"...{self.klucz[-4:]}" if self.klucz else "BRAK")
 
     # --- mapa grup ---
@@ -217,7 +218,8 @@ class Lekki:
         w = await ha.komenda(dane, timeout=20)
         return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
 
-    async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict, sym=False, persona: str = "") -> str:
+    async def specjalista(self, gid: str, prosba: str, wypowiedz: str, st: dict, sym=False, persona: str = "",
+                          kontekst: list | None = None) -> str:
         g = self.grupy.get(gid)
         if not g:
             return "BRAK: nie ma takiej grupy."
@@ -242,7 +244,8 @@ class Lekki:
             "wynikach narzędzi. Akcje wykonuj narzędziem 'wykonaj' - tylko na encjach oznaczonych [zapis] i skryptach z listy; "
             "[wprost] = tylko gdy użytkownik wyraźnie tego zażądał. Gdy prośby nie da się spełnić tym, co masz, "
             "odpowiedz zaczynając od 'BRAK:' i nazwij konkretnie, czego brakuje (encji, skryptu, uprawnienia)"
-            + (", a po tym znaczniku jednym zdaniem powiedz użytkownikowi, że tego nie umiesz.\n" if persona else ".\n")
+            + (", potem '||' i jedno zdanie do użytkownika, że tego nie umiesz. Odpowiedź do użytkownika: najwyżej dwa "
+               "krótkie zdania.\n" if persona else ".\n")
             + "Encje (id | nazwa | stan):\n" + "\n".join(wiersze or ["(brak)"]) +
             "\nSkrypty:\n" + ("\n".join(skr) or "(brak)") +
             f"\nWypowiedź użytkownika (dosłownie): {wypowiedz}"
@@ -252,7 +255,7 @@ class Lekki:
                  "input_schema": {"type": "object", "properties": {
                      "skrypt": {"type": "string"}, "zmienne": {"type": "object"},
                      "encja": {"type": "string"}, "usluga": {"type": "string"}, "dane": {"type": "object"}}}}]
-        msgs = [{"role": "user", "content": prosba}]
+        msgs = (kontekst or []) + [{"role": "user", "content": prosba}]
         akcje = []
         for _ in range(4):
             d = await self._api(system, msgs, narz, 600)
@@ -274,8 +277,9 @@ class Lekki:
                  f" | akcje: {akcje}" if akcje else "")
         if not sym and (odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje)):
             self._brak(gid, wypowiedz, prosba, odp, akcje)
+        self.ostatni_brak = odp.startswith("BRAK")
         if persona and odp.startswith("BRAK"):
-            odp = odp.split("\n")[-1] if "\n" in odp else re.sub(r"^BRAK:[^.]*\.\s*", "", odp) or odp
+            odp = odp.split("||", 1)[1].strip() if "||" in odp else "Tego jeszcze nie umiem."
         return odp
 
     def _brak(self, gid, wypowiedz, prosba, odp, akcje):
@@ -294,6 +298,12 @@ class Lekki:
             return ""
         return "Sprawdzam " + (z[0] if len(z) == 1 else ", ".join(z[:-1]) + " i " + z[-1]) + "."
 
+    def skrot(self, wypowiedz: str) -> str | None:
+        """Grupa, gdy slowa kluczowe wypowiedzi wskazuja dokladnie jedna (router pomijany)."""
+        w = _bez_ogonkow(wypowiedz)
+        traf = {gid for gid, g in (self.cfg.get("grupy") or {}).items() if gid in self.grupy and any(x in w for x in g.get("slowa", []))}
+        return traf.pop() if len(traf) == 1 else None
+
     async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False) -> str:
         """tekst = wypowiedz z prefiksami kanalu; wypowiedz = surowe slowa uzytkownika (do bramek 'wprost')."""
         if not self.klucz:
@@ -310,20 +320,32 @@ class Lekki:
         mowa = ""
         if sym:
             self.sym_akcje = []
-        for _ in range(3):
+        ostatnia_z = ""
+        gid = self.skrot(wypowiedz)
+        if gid:  # skrot: jeden specjalista od razu, glosem Krzeslawa, z ostatnimi turami jako kontekstem
+            if mow:
+                ostatnia_z = self.zapowiedz([gid])
+                zapowiedzi.append(asyncio.create_task(mow(ostatnia_z)))
+            uzyte.append(f"skrot_{gid}")
+            mowa = await self.specjalista(gid, tekst, wypowiedz, st, sym, persona=persona, kontekst=hist[-4:])
+            if self.ostatni_brak:  # skrot trafil zle albo grupa nie umie - jeszcze raz przez router
+                log.info("lekki: skrot %s -> BRAK, pytam router", gid)
+                gid, mowa = None, ""
+        for runda in range(0 if gid else 3):
             d = await self._api(system, msgs, self.narzedzia_routera(), 400)
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
             msgs.append({"role": "assistant", "content": d["content"]})
             z = self.zapowiedz([b["name"].removeprefix("grupa_") for b in uzycia]) if mow else ""
-            if z:
+            if z and z != ostatnia_z:
+                ostatnia_z = z
                 async def _po_kolei(z=z, prev=zapowiedzi[-1] if zapowiedzi else None):
                     if prev:
                         await asyncio.gather(prev, return_exceptions=True)
                     await mow(z)
                 zapowiedzi.append(asyncio.create_task(_po_kolei()))  # gra rownolegle ze specjalistami
-            if len(uzycia) == 1 and not uzyte:  # jeden specjalista w pierwszej rundzie - mowi sam, bez trzeciego wywolania
+            if len(uzycia) == 1 and runda == 0:  # jeden specjalista w pierwszej rundzie - mowi sam, bez trzeciego wywolania
                 b = uzycia[0]
                 uzyte.append(b["name"])
                 mowa = await self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""),
@@ -338,8 +360,9 @@ class Lekki:
                  "content": w if isinstance(w, str) else f"BLAD specjalisty: {w!r}"[:300]}
                 for b, w in zip(uzycia, wyniki)]})
         else:
-            mowa = ""
-        if not mowa:
+            if not gid:
+                mowa = ""
+        if not mowa and not gid:
             mowa = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip()
         if zapowiedzi:
             await asyncio.gather(*zapowiedzi, return_exceptions=True)  # odpowiedz dopiero po zapowiedzi
