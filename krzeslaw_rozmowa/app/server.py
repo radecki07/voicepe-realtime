@@ -49,7 +49,7 @@ PARTIAL_DOMKNIJ_S = float(O.get("partial_domknij_s", 1.4))
 AUDIO_LEAD_S = float(O.get("audio_lead_s", 0.3))
 # 2026-12-20: firmware va_client (ReSpeaker) daje realnie 8 kHz (co druga probka) przy etykiecie 16 kHz -
 # zmierzone: F0 ~258 Hz, Scribe na 16k: "[przyspieszone rozmowy]", na 8k: poprawny tekst.
-MIC_RATE = int(O.get("mic_sample_rate", 8000))
+MIC_RATE = int(O.get("mic_sample_rate", 16000))  # 0.1.21: firmware krz-ciagla-0.2 daje pelne 16 kHz
 AGENT = O.get("agent_id", "conversation.claude_conversation")
 PORT = int(O.get("websocket_port", 8090))
 TOKEN = O.get("device_token", "")
