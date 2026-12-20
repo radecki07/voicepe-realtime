@@ -90,7 +90,8 @@ DUCK_HOLD_S = float(O.get("duck_hold_s", 1.5))
 DUCK_POWROT_S = float(O.get("duck_powrot_s", 0.5))  # 0.1.20: plynny powrot do pelnej glosnosci
 # 0.1.19: bramka glosnosci - echo Krzeslawa w mikrofonie ma ok. -28..-40 dBFS, glos przy urzadzeniu -18..-26
 # (pomiar 20.12, bloki 0,25 s). Realtime STT przekreca echo tak, ze filtr slow go nie lapie.
-BARGE_DB = float(O.get("barge_db", -26.0))
+# 0.1.30: pomiar 20.12 na torze 16 kHz: echo Krzeslawa -26..-41 dBFS (zwykle -30..-38), glos przy urzadzeniu -11..-17
+BARGE_DB = float(O.get("barge_db", -22.0))
 STOPY = set("stop czekaj poczekaj zaczekaj cisza przestań dość wystarczy krzesław".split())
 
 
