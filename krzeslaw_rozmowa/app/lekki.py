@@ -301,6 +301,8 @@ class Lekki:
             if sym and not ODCZYT.search(eid):
                 self.sym_akcje.append(f"{eid} {json.dumps(wej.get('zmienne') or {}, ensure_ascii=False)}")
                 return "OK"
+            if not ODCZYT.search(eid) and getattr(self, "_brama", None):
+                await self._brama()
             try:
                 w = await ha.komenda(dane, timeout=45)
             except RuntimeError as e:
@@ -322,6 +324,8 @@ class Lekki:
         if sym:
             self.sym_akcje.append(f"{dom}.{usl} {eid} {json.dumps(wej.get('dane') or {}, ensure_ascii=False)}")
             return "OK"
+        if not (dom == "todo" and usl == "get_items") and getattr(self, "_brama", None):
+            await self._brama()
         w = await ha.komenda(dane, timeout=20)
         return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
 
@@ -412,7 +416,7 @@ class Lekki:
         traf = {gid for gid, g in (self.cfg.get("grupy") or {}).items() if gid in self.grupy and any(x in w for x in g.get("slowa", []))}
         return traf.pop() if len(traf) == 1 else None
 
-    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False, strumien=None) -> str:
+    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False, strumien=None, brama=None) -> str:
         """tekst = wypowiedz z prefiksami kanalu; wypowiedz = surowe slowa uzytkownika (do bramek 'wprost')."""
         if not self.klucz:
             return "Nie mam klucza do swojego mózgu, więc nic nie powiem z sensem."
@@ -428,6 +432,7 @@ class Lekki:
         mowa = ""
         if sym:
             self.sym_akcje = []
+        self._brama = brama  # 0.1.42: akcje zapisu czekaja, az uzytkownik skonczy mowic
         ostatnia_z = ""
         gid = self.skrot(wypowiedz)
         if gid:  # skrot: jeden specjalista od razu, glosem Krzeslawa, z ostatnimi turami jako kontekstem

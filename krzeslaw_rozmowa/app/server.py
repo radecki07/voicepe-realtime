@@ -76,8 +76,14 @@ PREFIKS_STT = (
     "wentylacja, pompa ciepla, fotowoltaika, Sobieszewo. Gdy sensu nie da sie odczytac, popros krotko o powtorzenie. Glos ma zyc: dynamike i emocje dobieraj do tresci tagami audio z persony, smielej niz w komunikatach - takze w krotkich odpowiedziach.) "
 )
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
-KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.35))
-KONIEC_NIEPELNY_S = float(O.get("koniec_niepelny_s", 1.6))
+KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.15))  # 0.1.42: start liczenia odpowiedzi (mowa czeka na brame)
+KONIEC_NIEPELNY_S = float(O.get("koniec_niepelny_s", 1.0))
+# 0.1.42: brama mowy - odpowiedz liczy sie od razu, ale glos (i akcje) rusza dopiero po ciszy uzytkownika;
+# dlugosc ciszy z oceny sensu (model: T skonczyl / N urwal). Dopowiedzenie przed glosem = odpowiedz do kosza.
+BRAMA_PEWNY_S = float(O.get("brama_pewny_s", 0.3))
+BRAMA_DOMYSLNA_S = float(O.get("brama_domyslna_s", 0.8))
+BRAMA_URWANY_S = float(O.get("brama_urwany_s", 1.6))
+BRAMA_MAX_S = float(O.get("brama_max_s", 4.0))  # najdluzej czekamy na cisze (np. dzieci gadaja w tle)
 NIEDOKONCZONE = set(
     "i a oraz ale że ze bo czy yy yyy eee ee em mmm no to w we na do z od dla po przy o u za "
     "który która które którego jak gdzie kiedy czyli albo lub potem jeszcze też mi mnie "
@@ -378,6 +384,7 @@ class Mowca:
             if not t:
                 continue
             if not self.cos:
+                await self.u.brama()  # 0.1.42: pierwsze zdanie dopiero po ciszy uzytkownika
                 self.cos = True
                 self.u.krz_tekst = ""
             self.u.krz_tekst = f"{self.u.krz_tekst} {t}".strip()[-600:]
@@ -427,6 +434,8 @@ class Urzadzenie:
         self.odpal_task = None  # odliczanie konca tury
         self.kolejka = ""  # dopowiedzenia zebrane, gdy agent juz mysli
         self.mowa_ts = 0.0  # ostatni nowy partial (uzytkownik mowi)
+        self.w_toku = ""  # 0.1.42: tekst, na ktory szykuje sie odpowiedz (jeszcze nie slychac)
+        self.koniec_ocena: str | None = None  # 0.1.42: T/N z oceny sensu dla w_toku
         # 0.1.15: filtr echa - mikrofon lapie wlasny glos Krzeslawa
         self.krz_tekst = ""
         self.echo_do = 0.0
@@ -741,6 +750,7 @@ class Urzadzenie:
                 log.info("%s: krotki wtret w trakcie mowy - pomijam: %s", self.nazwa, tekst[:60])
             return
         log.info("%s: uslyszane: %s", self.nazwa, tekst)
+        self.w_toku = tekst
         self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
 
     async def tekst(self, d: dict):
@@ -987,14 +997,68 @@ class Urzadzenie:
             await self._przerwij_mowe()
             return
         if self.odp_task and not self.odp_task.done():
+            if self.w_toku and not self.mowi and await self._dopowiada(tekst):
+                # 0.1.42: mowisz dalej, zanim Krzeslaw sie odezwal - szykowana odpowiedz do kosza, calosc od nowa
+                log.info("%s: dopowiadasz - porzucam szykowana odpowiedz: %s", self.nazwa, self.w_toku[:80])
+                poprz, self.w_toku = self.w_toku, ""
+                self.odp_task.cancel()
+                self.odp_task = None
+                self.zebrane = f"{poprz} {self.zebrane}".strip()
             return  # agent mysli - dopowiedzenie zbiera sie w segmentach i trafi do kolejki
         if self.faza != "listening":
             await self.faza_("listening")
+
+    async def _dopowiada(self, tekst: str) -> bool:
+        """0.1.42: nowy partial od wywolujacego (nie powtorka, nie obcy glos), gdy odpowiedz jeszcze nie gra."""
+        nowe = self.reszta(tekst)
+        if len(nowe.strip(" .,!?-")) < 2 or same_wypelniacze(nowe):
+            return False
+        if self.odcisk_ref is not None:
+            teraz = time.monotonic()
+            try:
+                sim, _ = await asyncio.to_thread(self.odcisk_ocen, self.okno_mic(teraz - 1.2, teraz))
+            except Exception:  # noqa: BLE001
+                sim = None
+            if sim is not None and sim != -1.0 and sim < ODCISK_OBCY_MOWA:
+                return False
+        return not self.mowi
+
+    async def _ocen_koniec(self, tekst: str):
+        """0.1.42: szybka ocena sensu - czy wywolujacy skonczyl mysl (T), czy urwal i zaraz doda (N)."""
+        lk = self.app.get("lekki")
+        if lk is None or not getattr(lk, "klucz", ""):
+            return
+        t0 = time.monotonic()
+        try:
+            d = await asyncio.wait_for(lk._api(
+                "Oceniasz transkrypcje mowy na zywo. Odpowiadasz jedna litera: T jesli mowiacy skonczyl mysl "
+                "i czeka na odpowiedz, N jesli wypowiedz jest urwana albo to dopiero wstep i zaraz doda reszte.",
+                [{"role": "user", "content": f"Ostatnio powiedziales: «{self.krz_tekst[-200:]}»\nWypowiedz: «{tekst}»"}],
+                None, 2), timeout=2.0)
+            o = "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text").strip().upper()[:1]
+        except Exception as e:  # noqa: BLE001
+            log.info("%s: ocena konca nieudana: %r", self.nazwa, e)
+            return
+        if self.w_toku == tekst and o in ("T", "N"):
+            self.koniec_ocena = o
+            log.info("%s: koniec wypowiedzi: %s (%.2f s)", self.nazwa, "skonczyl" if o == "T" else "urwal", time.monotonic() - t0)
+
+    async def brama(self):
+        """0.1.42: czekaj z glosem (i akcjami) na cisze uzytkownika; jej dlugosc z oceny sensu."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < BRAMA_MAX_S:
+            potrzeba = {"T": BRAMA_PEWNY_S, "N": BRAMA_URWANY_S}.get(self.koniec_ocena or "", BRAMA_DOMYSLNA_S)
+            if time.monotonic() - self.mowa_ts >= potrzeba:
+                break
+            await asyncio.sleep(0.05)
+        self.w_toku = ""  # od teraz odpowiedz jest juz "wypowiedziana" - dopowiedzenie idzie zwyklym torem
 
     # --- odpowiedz ---
     async def odpowiedz(self, tekst: str):
         t0 = time.monotonic()
         surowy = tekst
+        self.w_toku, self.koniec_ocena = tekst, None  # 0.1.42
+        asyncio.create_task(self._ocen_koniec(tekst))
         if self.po_klipie:
             self.po_klipie = False
             tekst = usun_klip(tekst)
@@ -1046,6 +1110,7 @@ class Urzadzenie:
                 return
             do_syntezy = "" if wynik.get("powiedziane") else oczysc(mowa)
             if do_syntezy:
+                await self.brama()
                 self.krz_tekst = do_syntezy
                 await self.synteza(do_syntezy, t1)
             if True:
@@ -1077,7 +1142,8 @@ class Urzadzenie:
             mowca = Mowca(self)
             try:
                 mowa = await self.app["lekki"].tura(tekst, uz, self.lekki_hist,
-                                                    mowca.zdanie if zapowiedzi_wl() else None, strumien=mowca.dodaj)
+                                                    mowca.zdanie if zapowiedzi_wl() else None, strumien=mowca.dodaj,
+                                                    brama=self.brama)
                 await mowca.koniec()
             except BaseException:
                 mowca.anuluj()
@@ -1458,6 +1524,8 @@ _PODGLAD_WZORY = [  # (fragment komunikatu w logu, znacznik w historii)
     ("wejscie w slowo", "✋ przerwanie"),
     ("pytanie w trakcie mowy", "✋ pytanie w trakcie"),
     ("mowie do ", "🔊 Krzesław"),
+    ("porzucam szykowana", "↺ mówisz dalej"),
+    ("koniec wypowiedzi: ", "⏱ ocena końca"),
     ("wyciety tekst zachety", "· zachęta"),
     ("dzwiek zamkniecia mikrofonu", "■ mikrofon zamknięty"),
     ("STT otwarte", "● mikrofon otwarty"),
