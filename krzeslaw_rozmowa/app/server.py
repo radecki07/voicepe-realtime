@@ -1441,6 +1441,90 @@ async def start(app: web.Application):
         await transkrybuj_klipy(app)
 
     asyncio.create_task(po_starcie())
+    if PODGLAD_WL:
+        Podglad(app).start()
+
+
+# --- 0.1.41: podglad na zywo w HA (sensor.krzeslaw_slyszy) - co Krzeslaw slyszy i co z tym robi ---
+PODGLAD_WL = bool(O.get("podglad_ha", True))
+PODGLAD_ENCJA = "sensor.krzeslaw_slyszy"
+_PODGLAD_WZORY = [  # (fragment komunikatu w logu, znacznik w historii)
+    ("STT> ", None),
+    ("uslyszane: ", "✔ do Krzesława"),
+    ("dopowiedzenie do kolejki: ", "✔ dopowiedzenie"),
+    ("inny glos", "✖ inny głos"),
+    ("echo", "✖ echo"),
+    ("odcisk glosu ustawiony", "★ wzorzec głosu"),
+    ("wejscie w slowo", "✋ przerwanie"),
+    ("pytanie w trakcie mowy", "✋ pytanie w trakcie"),
+    ("mowie do ", "🔊 Krzesław"),
+    ("wyciety tekst zachety", "· zachęta"),
+    ("dzwiek zamkniecia mikrofonu", "■ mikrofon zamknięty"),
+    ("STT otwarte", "● mikrofon otwarty"),
+]
+
+
+def _godz_pl() -> str:
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("Europe/Warsaw")).strftime("%H:%M:%S")
+    except Exception:  # noqa: BLE001
+        return time.strftime("%H:%M:%S")
+
+
+class Podglad(logging.Handler):
+    """Lapie komunikaty loggera krzeslaw i co najwyzej 4 razy na sekunde wystawia je w HA jako sensor."""
+
+    def __init__(self, app):
+        super().__init__(logging.INFO)
+        self.app, self.tekst, self.faza, self.hist = app, "", "cisza", []
+        self.zmiana = asyncio.Event()
+        self.petla = None
+
+    def start(self):
+        self.petla = asyncio.get_running_loop()
+        logging.getLogger("krzeslaw").addHandler(self)
+        asyncio.create_task(self._wysylaj())
+
+    def emit(self, rec):
+        try:
+            m = rec.getMessage()
+        except Exception:  # noqa: BLE001
+            return
+        if ": " not in m:
+            return
+        for wzor, znak in _PODGLAD_WZORY:
+            if wzor in m:
+                reszta = m.split(wzor, 1)[1] if wzor.endswith(" ") else m.split(": ", 1)[1]
+                if znak is None:
+                    self.tekst, self.faza = reszta[-250:], "słyszę"
+                else:
+                    if "mikrofon" in znak:
+                        self.faza = "słucham" if "otwarty" in znak else "cisza"
+                    elif znak.startswith("🔊"):
+                        self.faza, reszta = "Krzesław mówi", reszta.split(": ", 1)[-1]
+                    self.hist = (self.hist + [f"{_godz_pl()} {znak}: {reszta[:160]}"])[-14:]
+                if self.petla is not None:
+                    self.petla.call_soon_threadsafe(self.zmiana.set)
+                return
+
+    async def _wysylaj(self):
+        url = f"http://supervisor/core/api/states/{PODGLAD_ENCJA}"
+        h = {"Authorization": f"Bearer {HA_TOKEN}", "content-type": "application/json"}
+        while True:
+            await self.zmiana.wait()
+            self.zmiana.clear()
+            dane = {"state": (self.tekst or "-")[:250],
+                    "attributes": {"friendly_name": "Krzesław słyszy", "icon": "mdi:ear-hearing", "faza": self.faza,
+                                   "historia": "\n".join(reversed(self.hist))}}
+            try:
+                async with self.app["http"].post(url, json=dane, headers=h, timeout=5) as r:
+                    await r.read()
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.25)
 
 
 async def stop(app: web.Application):
