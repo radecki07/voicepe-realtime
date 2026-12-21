@@ -540,6 +540,12 @@ class Urzadzenie:
                 log.info("%s: glosno (%.0f dB), ale to echo Krzeslawa (odcisk %.2f) - nie przyciszam",
                          self.nazwa, db, self.sk_ost or 0.0)
             return
+        if self.odcisk_ref is not None and sim is not None and sim < ODCISK_OBCY_MOWA:
+            if teraz - self.duck_log > 3:
+                self.duck_log = teraz
+                log.info("%s: glosno (%.0f dB), ale inny glos niz wywolujacy (odcisk %.2f) - nie przyciszam",
+                         self.nazwa, db, sim)
+            return  # 0.1.37: dziecko przy urzadzeniu nie scisza Krzeslawa (tylko wywolujacy albo "stop")
         if teraz >= self.przycisz_do:
             log.info("%s: glos przy urzadzeniu (%.0f dB, Krzeslaw %s) - przyciszam", self.nazwa, db,
                      "-" if self.sk_ost is None else f"{self.sk_ost:.2f}")
