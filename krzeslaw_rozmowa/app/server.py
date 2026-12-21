@@ -98,7 +98,7 @@ BARGE_DB = float(O.get("barge_db", -22.0))
 GATE_DB = float(O.get("gate_db", -30.0))
 # 0.1.34: odcisk glosu - wzorzec z pierwszej wypowiedzi po wybudzeniu; obcy glos (dziecko, tlo) jest pomijany,
 # glos wywolujacego scisza/przerywa Krzeslawa nawet z dalszej czesci kuchni. Progi: cosinus CAM++.
-ODCISK_ODRZUC = float(O.get("odcisk_odrzuc", 0.15))  # ponizej - inny mowca (przy >= 1,2 s mowy i >= 3 slowach)
+ODCISK_ODRZUC = float(O.get("odcisk_odrzuc", 0.25))  # 0.1.38: dziecko po mowie dalo 0,20, Radek 0,41-0,65  # ponizej - inny mowca (przy >= 1,2 s mowy i >= 3 slowach)
 ODCISK_TEN_SAM = float(O.get("odcisk_ten_sam", 0.33))
 ODCISK_KRZ = float(O.get("odcisk_krz", 0.45))
 # 0.1.35: wzorzec Krzeslawa uczony z echa w mikrofonie ReSpeakera (czysty glos zachet nie pasowal: 0,24-0,28);
@@ -109,7 +109,10 @@ ODCISK_WZORZEC_MAX_KRZ = 0.45
 # 0.1.36 (pomiar 21.12 15:40): echo po AEC zalezy od glosnosci (wzorzec z 0,2 dawal echu przy 0,75 tylko 0,08-0,46,
 # a Radkowi 0,20-0,34) - progi Krzeslawa podniesione do 0,45; wzorzec wywolujacego tylko z glosu przy urzadzeniu
 ODCISK_WZORZEC_MIN_DB = float(O.get("odcisk_wzorzec_min_db", -30.0))  # cichy daleki dzwiek (-41 dB) to nie wywolujacy
-ODCISK_OBCY_MOWA = float(O.get("odcisk_obcy_mowa", 0.2))  # w trakcie mowy: ponizej - nie wywolujacy (dzieci 0,0-0,17)  # wzorca wywolujacego nie bierzemy z fragmentu podobnego do Krzeslawa  # podobienstwo do glosu Krzeslawa (zachety) - echo  # powyzej - na pewno wywolujacy (sciszanie / przerwanie)
+ODCISK_OBCY_MOWA = float(O.get("odcisk_obcy_mowa", 0.2))
+# 0.1.38: werdykt dla calej wypowiedzi z pomiarow partiali (okna 1,2 s): dlugie okno miesza echo, a echo
+# Krzeslawa daje do wzorca Radka ok. 0,3 - pytanie dziecka przechodzilo (21.12 15:56: 3 przerwania)
+ODCISK_OBCY_SEG = float(O.get("odcisk_obcy_seg", 0.25))  # max z partiali wypowiedzi ponizej - to nie wywolujacy  # w trakcie mowy: ponizej - nie wywolujacy (dzieci 0,0-0,17)  # wzorca wywolujacego nie bierzemy z fragmentu podobnego do Krzeslawa  # podobienstwo do glosu Krzeslawa (zachety) - echo  # powyzej - na pewno wywolujacy (sciszanie / przerwanie)
 STOPY = set("stop czekaj poczekaj zaczekaj cisza przestań dość wystarczy krzesław".split())
 
 
@@ -437,6 +440,7 @@ class Urzadzenie:
         self.seg_od: float | None = None  # poczatek biezacego segmentu mowy
         self.odcisk_ref = None  # wzorzec glosu wywolujacego (sesja)
         self.sim_ost = (0.0, None)
+        self.seg_sims: list[tuple[float, float]] = []  # 0.1.38: (czas, podobienstwo) partiali w trakcie mowy
         self.sk_ost = None  # 0.1.35: podobienstwo ostatniego okna do glosu Krzeslawa
         self.duck_task = None
         self.duck_log = 0.0  # (czas, podobienstwo) ostatniego pomiaru w trakcie mowy Krzeslawa
@@ -682,11 +686,26 @@ class Urzadzenie:
             self.odcisk_ref = od.dolicz(self.odcisk_ref, v)
         return False
 
+    def _seg_obcy(self, od_t: float):
+        """0.1.38: True/False z pomiarow partiali od od_t (max < ODCISK_OBCY_SEG = nie wywolujacy), None bez pomiarow."""
+        if self.odcisk_ref is None:
+            return None
+        s = [x[1] for x in self.seg_sims if x[0] >= od_t - 0.5]
+        if not s:
+            return None
+        return max(s) < ODCISK_OBCY_SEG
+
     async def _obcy_w_mowie(self, tekst: str, od_t: float | None) -> bool:
         """0.1.36: wypowiedz w trakcie mowy Krzeslawa od kogos innego niz wywolujacy (21.12: dzieci przerywaly)."""
         if self.odcisk_ref is None or any(w in STOPY for w in _norm(tekst).split()):
             return False
         teraz = time.monotonic()
+        werdykt = self._seg_obcy(od_t if od_t is not None else teraz - 6.0)
+        if werdykt is not None:
+            s = [x[1] for x in self.seg_sims if x[0] >= (od_t if od_t is not None else teraz - 6.0) - 0.5]
+            if werdykt:
+                log.info("%s: inny glos w trakcie mowy (partiale max %.2f) - nie przerywam: %s", self.nazwa, max(s), tekst[:60])
+            return werdykt
         try:
             sim, _ = await asyncio.to_thread(self.odcisk_ocen, self.okno_mic(max(od_t or teraz - 3.0, teraz - 6.0), teraz))
         except Exception:  # noqa: BLE001
@@ -920,6 +939,11 @@ class Urzadzenie:
                     self.sim_ost = (teraz, sim)
                 else:
                     sim = self.sim_ost[1]
+            if sim is not None and sim != -1.0 and teraz - self.sim_ost[0] < 0.05:
+                self.seg_sims = [x for x in self.seg_sims if teraz - x[0] < 30] + [(teraz, sim)]
+            werdykt = self._seg_obcy(self.seg_od if self.seg_od is not None else teraz - 3.0)
+            if werdykt and sim is not None and sim != -1.0:
+                sim = min(sim, ODCISK_OBCY_MOWA - 0.01)  # 0.1.38: wypowiedz dziecka - nie sciszac w ogole
             if sim == -1.0 and not stop:
                 return  # 0.1.34: w mikrofonie slychac samego Krzeslawa (echo) - nie sciszac, nie przerywac
             ten_sam = sim is not None and sim >= ODCISK_TEN_SAM
