@@ -36,6 +36,9 @@ ZAKUPY_KONTEKST_S = 300  # sciaga (historia, zapasy, koszyki) odswiezana co 5 mi
 WEJSCIE_ZAKUPY = re.compile(r"\b(idziemy|idzmy|pojdziemy|jedziemy|jade|ide|robimy|zrobmy|zrobimy|zaczynamy|zacznijmy|"
                             r"ogarnijmy|przygotujmy|ulozmy|planujemy|zaplanujmy)\b.{0,25}\b(na zakupy|zakupy|liste zakupow)"
                             r"|tryb zakup")
+# 0.1.49: koniec trybu zakupow deterministycznie (nie zalezy od tego, czy model zawola zakupy_koniec)
+KONIEC_ZAKUPY = re.compile(r"^(ok |dobra |dobrze |to )?(koniec|to wszystko|wszystko|wystarczy|konczymy|starczy)"
+                           r"( dziekuje| dzieki| na dzis| zakupow)?$")
 ZAKUPY_DOMYSLNE = (
     "TRYB ZAKUPÓW. Prowadzisz z domownikiem rozmowę o liście zakupów do domu. Ty prowadzisz: na początek jednym-dwoma "
     "zdaniami mówisz, co już jest na liście i co według danych się kończy, i proponujesz pierwszą rzecz. Potem po "
@@ -543,6 +546,12 @@ class Lekki:
         zakupy["ts"] = time.time()
         if sym:
             self.sym_akcje = []
+        # 0.1.49: bez prefiksu ciaglej rozmowy (jego reguly [cisza] zbijaly model: "nie, nie", "slyszales?" -> [cisza])
+        tekst = ("(Tekst z rozpoznawania mowy - bywa przekrecony; rozumiesz go po brzmieniu, bez komentowania.) "
+                 + wypowiedz)
+        koniec = bool(KONIEC_ZAKUPY.match(re.sub(r"[^a-z ]", "", _bez_ogonkow(wypowiedz).lower()).strip()))
+        if koniec:
+            tekst += " (Domownik kończy zakupy: jednym zdaniem podsumuj, co dopisałeś, i zawołaj zakupy_koniec.)"
         kont, lista = await asyncio.gather(self._zakupy_kontekst(zakupy), self._lista())
         instr = (_wczytaj(PLIK_ZAKUPY, "") if os.path.exists(PLIK_ZAKUPY) else "") or ZAKUPY_DOMYSLNE
         stan = (f"LISTA ZAKUPÓW TERAZ: {'; '.join(lista) or '(pusta)'}\n"
@@ -554,9 +563,10 @@ class Lekki:
         narz = self._narzedzia_zakupow() + self.narzedzia_routera()
         mowa, uzyte = "", []
         for _ in range(4):
-            d = await self._api_s(system, msgs, narz, 700, Filtr(strumien) if strumien else None)
+            # 0.1.49: runda bez strumienia - mowimy dopiero tekst rundy bez narzedzi (zero dublowanych potwierdzen)
+            d = await self._api(system, msgs, narz, 700)
             runda_txt = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text")
-            mowa += runda_txt
+            mowa = runda_txt
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
@@ -572,12 +582,16 @@ class Lekki:
                         w = await self._zakupy_narzedzie(b, zakupy, lista, sym)
                 except Exception as e:  # noqa: BLE001
                     w = f"BLAD: {e}"[:300]
-                if runda_txt.strip():  # 0.1.47: tekst przed narzedziem juz poszedl do glosnika
-                    w += (" [Zdanie przed narzędziem już wypowiedziałeś na głos. Nie powtarzaj potwierdzenia ani "
-                          "podsumowania - powiedz tylko to, czego jeszcze nie było, zwykle samo następne pytanie.]")
                 wyniki.append({"type": "tool_result", "tool_use_id": b["id"], "content": w})
             msgs.append({"role": "user", "content": wyniki})
         mowa = mowa.strip()
+        if koniec and zakupy.get("aktywny"):  # model nie zawolal zakupy_koniec - konczymy i tak
+            zakupy.update(aktywny=False, zmiana=True, zamknij=True)
+            log.info("lekki: tryb zakupow ZAKONCZONY slowem (dopisane: %s)", zakupy.get("dodane"))
+        if mowa and strumien and not mowa.lower().startswith("[cisza"):
+            f = Filtr(strumien)
+            f(mowa)
+            f.koniec()
         hist.append({"role": "user", "content": wypowiedz})
         hist.append({"role": "assistant", "content": mowa or "[cisza]"})
         del hist[:-HIST_MAX]
