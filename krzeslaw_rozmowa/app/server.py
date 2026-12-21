@@ -53,6 +53,8 @@ STT_MODEL_V3 = O.get("stt_model_v3", "scribe_v3_live")
 STT_WCZESNY_P = float(O.get("stt_wczesny_p", 0.3))  # od tego prawdopodobienstwa zaczynamy liczyc odpowiedz
 P_KONIEC = float(O.get("p_koniec", 0.5))  # brama: powyzej - skonczyl (krotka cisza)
 P_URWANE = float(O.get("p_urwane", 0.15))  # brama: ponizej - urwal (dluga cisza)
+ZAMKNIJ = {"koniec", "koniec rozmowy", "to wszystko", "dziękuję to wszystko", "dzięki to wszystko",
+           "to wszystko dziękuję", "to wszystko dzięki", "wystarczy dziękuję", "koniec dziękuję", "dziękuję koniec"}
 CISZE_MAX = int(O.get("cisze_max", 2))  # po tylu "nie do mnie" z rzedu rozmowa sie zamyka
 
 
@@ -92,7 +94,7 @@ PREFIKS_STT = (
     "(Tekst z automatycznego rozpoznawania mowy - bywa przekrecony. Gdy cos brzmi bez sensu, odczytaj to, co "
     "rozmowca najpewniej powiedzial, po podobnym brzmieniu i kontekscie; slowa domowe: Krzeslaw (bywa Krzysztof), "
     "Krystyna, Erwan, Jadzia, Radek, Irmina, Leo/Leonard, Teo/Teodor, choinka, brama, podlewanie, nawilzacz, "
-    "wentylacja, pompa ciepla, fotowoltaika, Sobieszewo. Gdy sensu nie da sie odczytac, popros krotko o powtorzenie. Glos ma zyc: dynamike i emocje dobieraj do tresci tagami audio z persony, smielej niz w komunikatach - takze w krotkich odpowiedziach.) "
+    "wentylacja, pompa ciepla, fotowoltaika, Sobieszewo. Gdy sensu nie da sie odczytac, popros krotko o powtorzenie. Nigdy nie mow na glos, co i jak poprawiles w rozpoznanym tekscie - po prostu dzialaj. Glos ma zyc: dynamike i emocje dobieraj do tresci tagami audio z persony, smielej niz w komunikatach - takze w krotkich odpowiedziach.) "
 )
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
 KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.05))  # 0.1.42: start liczenia odpowiedzi (mowa czeka na brame)
@@ -1137,6 +1139,13 @@ class Urzadzenie:
         if len(tekst.strip(" .,!?-")) < 2:
             log.info("%s: po wycieciu zachety nic nie zostalo - slucham dalej", self.nazwa)
             return
+        if _norm(tekst) in ZAMKNIJ:
+            # 0.1.44: "koniec" / "to wszystko" zamyka mikrofon od razu, bez czekania na koniec okna rozmowy
+            await self.brama()  # gdyby jednak mowil dalej, tura zostanie porzucona jak kazda inna
+            log.info("%s: koniec rozmowy na zyczenie (%s) - zamykam mikrofon", self.nazwa, tekst[:40])
+            await self.faza_("idle", followup=False)
+            asyncio.create_task(self.dzwiek_zamkniecia())
+            return
         pierwsza, self.po_wybudzeniu = self.po_wybudzeniu, False
         uz = tekst  # surowe slowa uzytkownika (bramki 'wprost' lekkiego Krzeslawa)
         if not pierwsza:
@@ -1649,6 +1658,7 @@ _PODGLAD_WZORY = [  # (fragment komunikatu w logu, znacznik w historii)
     ("koniec wypowiedzi: ", "⏱ ocena końca"),
     ("brama: ", "⏱ koniec tury"),
     ("nie do mnie", "· nie do mnie"),
+    ("koniec rozmowy na zyczenie", "■ koniec na życzenie"),
     ("wyciety tekst zachety", "· zachęta"),
     ("dzwiek zamkniecia mikrofonu", "■ mikrofon zamknięty"),
     ("STT otwarte", "● mikrofon otwarty"),

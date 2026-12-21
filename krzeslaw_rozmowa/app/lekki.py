@@ -312,6 +312,8 @@ class Lekki:
                 w = await ha.komenda(dane, timeout=45)
             return "OK " + json.dumps(w.get("response") or {}, ensure_ascii=False)[:1500]
         eid, usl = wej.get("encja", ""), wej.get("usluga", "")
+        # 0.1.44: model podawal "light.turn_on" zamiast "turn_on" i akcja byla odrzucana (21.12 18:04, swiatlo w jadalni)
+        usl = str(usl).rsplit(".", 1)[-1].strip()
         if not self._moze_zapis(g, eid, usl):
             return f"ODMOWA: {usl} na {eid} nie jest dozwolone w tej grupie."
         if not self._wprost_ok(eid, wypowiedz):
@@ -362,7 +364,8 @@ class Lekki:
             f"\nWypowiedź użytkownika (dosłownie): {wypowiedz}"
         )
         narz = [{"name": "wykonaj", "description": "Wykonuje akcję: uruchom skrypt (pole 'skrypt', opcjonalnie 'zmienne') "
-                 "albo usługę na encji (pola 'encja', 'usluga', opcjonalnie 'dane', np. brightness_pct, item, option).",
+                 "albo usługę na encji (pola 'encja', 'usluga' - sama nazwa bez domeny, np. turn_on, turn_off; opcjonalnie "
+                 "'dane', np. brightness_pct, item, option).",
                  "input_schema": {"type": "object", "properties": {
                      "skrypt": {"type": "string"}, "zmienne": {"type": "object"},
                      "encja": {"type": "string"}, "usluga": {"type": "string"}, "dane": {"type": "object"}}}}]
