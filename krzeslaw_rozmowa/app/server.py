@@ -1701,6 +1701,7 @@ class Podglad(logging.Handler):
     def __init__(self, app):
         super().__init__(logging.INFO)
         self.app, self.tekst, self.faza, self.hist = app, "", "cisza", []
+        self.rozmowa = None  # 0.1.48: binary_sensor.krzeslaw_rozmowa (kolejka TTS czeka, gdy trwa rozmowa)
         self.zmiana = asyncio.Event()
         self.petla = None
 
@@ -1716,6 +1717,10 @@ class Podglad(logging.Handler):
             return
         if ": " not in m:
             return
+        roz = True if "STT otwarte" in m else False if ("STT zamkniete" in m or "dzwiek zamkniecia" in m) else None
+        if roz is not None and roz != self.rozmowa and self.petla is not None:
+            self.rozmowa = roz
+            self.petla.call_soon_threadsafe(lambda: asyncio.ensure_future(self._rozmowa(roz)))
         for wzor, znak in _PODGLAD_WZORY:
             if wzor in m:
                 reszta = m.split(wzor, 1)[1] if wzor.endswith(" ") else m.split(": ", 1)[1]
@@ -1730,6 +1735,17 @@ class Podglad(logging.Handler):
                 if self.petla is not None:
                     self.petla.call_soon_threadsafe(self.zmiana.set)
                 return
+
+    async def _rozmowa(self, wl: bool):
+        url = "http://supervisor/core/api/states/binary_sensor.krzeslaw_rozmowa"
+        h = {"Authorization": f"Bearer {HA_TOKEN}", "content-type": "application/json"}
+        dane = {"state": "on" if wl else "off",
+                "attributes": {"friendly_name": "Krzesław — rozmowa trwa", "icon": "mdi:account-voice"}}
+        try:
+            async with self.app["http"].post(url, json=dane, headers=h, timeout=5) as r:
+                await r.read()
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _wysylaj(self):
         url = f"http://supervisor/core/api/states/{PODGLAD_ENCJA}"

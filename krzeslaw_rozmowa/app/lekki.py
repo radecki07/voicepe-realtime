@@ -26,6 +26,8 @@ PLIK_GRUPY = "/homeassistant/scripts_python/krzeslaw_grupy.json"
 PLIK_KULA = "/homeassistant/scripts_python/kula_grupy.json"
 PLIK_PERSONA = "/homeassistant/prompts/krzeslaw_lekki.txt"
 PLIK_BRAKI = "/share/krzeslaw_lekki_braki.log"
+PLIK_LOG_KRZ = "/homeassistant/scripts_python/krzeslaw_log.jsonl"  # 0.1.48: wypowiedzi Krzeslawa ze wszystkich kanalow
+KOMUNIKAT_SWIEZY_S = 600
 PLIK_ZAKUPY = "/homeassistant/prompts/krzeslaw_zakupy.txt"  # 0.1.46: instrukcja trybu zakupow (edytowalna bez wdrozenia)
 LISTA_ZAKUPOW = "todo.lista_zakupow"
 ZAKUPY_TTL_S = 900  # tryb zakupow wygasa po 15 min bez tury
@@ -276,6 +278,27 @@ class Lekki:
     async def stany(self) -> dict[str, dict]:
         return {s["entity_id"]: s for s in await self.app["ha"].komenda({"type": "get_states"})}
 
+    def _ostatni_komunikat(self) -> str:
+        """0.1.48: ostatni komunikat/odprawa z glosnika (np. przerwany slowem wybudzenia) - Krzeslaw wie, co mowil."""
+        try:
+            with open(PLIK_LOG_KRZ, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 30000))
+                linie = f.read().decode("utf-8", "replace").splitlines()[1:]
+            for l in reversed(linie):
+                w = json.loads(l)
+                if w.get("kanal") not in ("komunikat", "odprawa"):
+                    continue
+                ts = dt.datetime.fromisoformat(w["ts"])
+                if (dt.datetime.now() - ts).total_seconds() > KOMUNIKAT_SWIEZY_S:
+                    return ""
+                tekst = re.sub(r"\[[a-z ]+\]\s*", "", str(w.get("tekst", "")))[:600]
+                return (f" Ostatnio z głośnika ({ts:%H:%M}) powiedziałeś komunikat - mógł zostać przerwany słowem "
+                        f"wybudzenia, wtedy domownik pewnie pyta o niego: «{tekst}»")
+        except (OSError, ValueError, KeyError):
+            pass
+        return ""
+
     def dane(self, st: dict) -> str:
         teraz = dt.datetime.now()
         kto = [n for e, n in (("binary_sensor.obecnosc_dom_radek", "Radek"), ("binary_sensor.obecnosc_dom_irmina", "Irmina"),
@@ -283,7 +306,7 @@ class Lekki:
                if (st.get(e) or {}).get("state") == "on"]
         tryb = (st.get("input_select.tryb_domu") or {}).get("state", "?")
         return (f"DANE: {DNI[teraz.weekday()]} {teraz:%d.%m.%Y}, godzina {teraz:%H:%M}. Tryb domu: {tryb}. "
-                f"W domu: {', '.join(kto) or 'nikt z domowników (wg czujników)'}.")
+                f"W domu: {', '.join(kto) or 'nikt z domowników (wg czujników)'}." + self._ostatni_komunikat())
 
     def narzedzia_routera(self, zakupy: bool = False) -> list[dict]:
         t = []
