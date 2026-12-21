@@ -532,7 +532,8 @@ class Lekki:
         mowa, uzyte = "", []
         for _ in range(4):
             d = await self._api_s(system, msgs, narz, 700, Filtr(strumien) if strumien else None)
-            mowa += "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text")
+            runda_txt = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text")
+            mowa += runda_txt
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
@@ -548,6 +549,9 @@ class Lekki:
                         w = await self._zakupy_narzedzie(b, zakupy, lista, sym)
                 except Exception as e:  # noqa: BLE001
                     w = f"BLAD: {e}"[:300]
+                if runda_txt.strip():  # 0.1.47: tekst przed narzedziem juz poszedl do glosnika
+                    w += (" [Zdanie przed narzędziem już wypowiedziałeś na głos. Nie powtarzaj potwierdzenia ani "
+                          "podsumowania - powiedz tylko to, czego jeszcze nie było, zwykle samo następne pytanie.]")
                 wyniki.append({"type": "tool_result", "tool_use_id": b["id"], "content": w})
             msgs.append({"role": "user", "content": wyniki})
         mowa = mowa.strip()
