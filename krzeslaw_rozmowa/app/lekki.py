@@ -708,7 +708,7 @@ class Lekki:
                   {"type": "text", "text": self.dane(st) + "\n" + stan}]
         msgs = hist[-HIST_MAX:] + [{"role": "user", "content": tekst}]
         narz = self._narzedzia_zakupow() + self.narzedzia_routera()
-        mowa, uzyte, powiedziane = "", [], []
+        mowa, uzyte, powiedziane, poprawka = "", [], [], False
         f = Filtr(strumien) if strumien else None
         for _ in range(4):
             # 0.1.49: runda bez strumienia - mowimy dopiero tekst rundy bez narzedzi (zero dublowanych potwierdzen)
@@ -717,7 +717,18 @@ class Lekki:
             mowa = runda_txt
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
-                break
+                # 0.1.51: model mowi "dopisane" bez wywolania narzedzia albo milczy na wyliczanke - jedna runda poprawkowa
+                klamie = not uzyte and re.search(r"(?<!nie )\bdopis(an|uj|al)", _bez_ogonkow(mowa))
+                milczy = mowa.strip().lower().startswith("[cisza") and len(re.findall(r"\w{3,}", wypowiedz)) >= 2
+                if poprawka or not (klamie or milczy):
+                    break
+                poprawka = True
+                log.info("lekki: zakupy - runda poprawkowa (%s): %s", "bez narzedzia" if klamie else "cisza", mowa.strip()[:80])
+                msgs.append({"role": "assistant", "content": mowa.strip() or "[cisza]"})
+                msgs.append({"role": "user", "content": "(System: nic nie zostało dopisane, bo nie wywołałeś lista_dodaj. Jeśli "
+                             "domownik wymienił rzeczy do kupienia, wywołaj lista_dodaj teraz, ze wszystkimi naraz. Jeśli nie, "
+                             "odpowiedz mu krótko. Nie odpowiadaj [cisza].)"})
+                continue
             msgs.append({"role": "assistant", "content": d["content"]})
             wyniki, rap = [], {}
             for b in uzycia:
