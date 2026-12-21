@@ -100,12 +100,16 @@ GATE_DB = float(O.get("gate_db", -30.0))
 # glos wywolujacego scisza/przerywa Krzeslawa nawet z dalszej czesci kuchni. Progi: cosinus CAM++.
 ODCISK_ODRZUC = float(O.get("odcisk_odrzuc", 0.15))  # ponizej - inny mowca (przy >= 1,2 s mowy i >= 3 slowach)
 ODCISK_TEN_SAM = float(O.get("odcisk_ten_sam", 0.33))
-ODCISK_KRZ = float(O.get("odcisk_krz", 0.30))
+ODCISK_KRZ = float(O.get("odcisk_krz", 0.45))
 # 0.1.35: wzorzec Krzeslawa uczony z echa w mikrofonie ReSpeakera (czysty glos zachet nie pasowal: 0,24-0,28);
 # pomiar 19:09: echo Krzeslawa 0,35-0,53, Radek 0,20 (do wzorca echa), Radek-Radek 0,41
 PLIK_KRZ = "/homeassistant/scripts_python/krzeslaw_odcisk_krz.json"
 ODCISK_KRZ_PEWNY = float(O.get("odcisk_krz_pewny", 0.45))  # po mowie: pomijamy segment tylko przy pewnym echu
-ODCISK_WZORZEC_MAX_KRZ = 0.25  # wzorca wywolujacego nie bierzemy z fragmentu podobnego do Krzeslawa  # podobienstwo do glosu Krzeslawa (zachety) - echo  # powyzej - na pewno wywolujacy (sciszanie / przerwanie)
+ODCISK_WZORZEC_MAX_KRZ = 0.45
+# 0.1.36 (pomiar 21.12 15:40): echo po AEC zalezy od glosnosci (wzorzec z 0,2 dawal echu przy 0,75 tylko 0,08-0,46,
+# a Radkowi 0,20-0,34) - progi Krzeslawa podniesione do 0,45; wzorzec wywolujacego tylko z glosu przy urzadzeniu
+ODCISK_WZORZEC_MIN_DB = float(O.get("odcisk_wzorzec_min_db", -30.0))  # cichy daleki dzwiek (-41 dB) to nie wywolujacy
+ODCISK_OBCY_MOWA = float(O.get("odcisk_obcy_mowa", 0.2))  # w trakcie mowy: ponizej - nie wywolujacy (dzieci 0,0-0,17)  # wzorca wywolujacego nie bierzemy z fragmentu podobnego do Krzeslawa  # podobienstwo do glosu Krzeslawa (zachety) - echo  # powyzej - na pewno wywolujacy (sciszanie / przerwanie)
 STOPY = set("stop czekaj poczekaj zaczekaj cisza przestań dość wystarczy krzesław".split())
 
 
@@ -415,6 +419,7 @@ class Urzadzenie:
         self.segment = ""  # ostatni zamkniety segment STT (do wykrywania powtorek/rozszerzen)
         self.segment_ts = 0.0
         self.zebrane = ""  # zamkniete segmenty czekajace na koniec tury
+        self.zebrane_od: float | None = None  # 0.1.36: poczatek zebranych segmentow (odcisk przy pytaniu w trakcie mowy)
         self.odpal_task = None  # odliczanie konca tury
         self.kolejka = ""  # dopowiedzenia zebrane, gdy agent juz mysli
         self.mowa_ts = 0.0  # ostatni nowy partial (uzytkownik mowi)
@@ -610,6 +615,8 @@ class Urzadzenie:
             if not self.zebrane:
                 return
         else:
+            if not self.zebrane:
+                self.zebrane_od = seg_od if seg_od is not None else teraz - 2.0
             self.zebrane = f"{self.zebrane} {nowe}".strip()
         czekaj = KONIEC_PELNY_S if wyglada_na_koniec(self.zebrane) else KONIEC_NIEPELNY_S
         log.info("%s: segment (%s, czekam %.2f s): %s", self.nazwa, zrodlo, czekaj, self.zebrane[:120])
@@ -647,12 +654,16 @@ class Urzadzenie:
                 sim2, v2 = self.odcisk_ocen(pcm2)
                 if v2 is None:
                     return False
+                db2 = _najglosniej_db(pcm2, 1.2)
+                if db2 < ODCISK_WZORZEC_MIN_DB:
+                    log.info("%s: za cicho na wzorzec (%.0f dB) - nie ustawiam: %s", self.nazwa, db2, tekst[:60])
+                    return False
                 if self.sk_ost is not None and self.sk_ost >= ODCISK_WZORZEC_MAX_KRZ:
                     log.info("%s: fragment podobny do Krzeslawa (%.2f) - nie ustawiam wzorca: %s",
                              self.nazwa, self.sk_ost, tekst[:60])
                     return False
                 self.odcisk_ref = v2
-                log.info("%s: odcisk glosu ustawiony (%.1f s, Krzeslaw %s): %s", self.nazwa, sek2,
+                log.info("%s: odcisk glosu ustawiony (%.1f s, %.0f dB, Krzeslaw %s): %s", self.nazwa, sek2, db2,
                          "-" if self.sk_ost is None else f"{self.sk_ost:.2f}", tekst[:60])
             return False
         stop = any(w in STOPY for w in slowa)
@@ -665,12 +676,27 @@ class Urzadzenie:
             self.odcisk_ref = od.dolicz(self.odcisk_ref, v)
         return False
 
+    async def _obcy_w_mowie(self, tekst: str, od_t: float | None) -> bool:
+        """0.1.36: wypowiedz w trakcie mowy Krzeslawa od kogos innego niz wywolujacy (21.12: dzieci przerywaly)."""
+        if self.odcisk_ref is None or any(w in STOPY for w in _norm(tekst).split()):
+            return False
+        teraz = time.monotonic()
+        try:
+            sim, _ = await asyncio.to_thread(self.odcisk_ocen, self.okno_mic(max(od_t or teraz - 3.0, teraz - 6.0), teraz))
+        except Exception:  # noqa: BLE001
+            return False
+        if sim is not None and sim != -1.0 and sim < ODCISK_OBCY_MOWA:
+            log.info("%s: inny glos w trakcie mowy (odcisk %.2f) - nie przerywam: %s", self.nazwa, sim, tekst[:60])
+            return True
+        return False
+
     async def _odpal_po(self, czekaj: float):
         try:
             await asyncio.sleep(czekaj)
         except asyncio.CancelledError:
             return
         tekst, self.zebrane = self.zebrane, ""
+        zebrane_od, self.zebrane_od = self.zebrane_od, None
         if not tekst:
             return
         if self.odp_task and not self.odp_task.done():
@@ -678,6 +704,8 @@ class Urzadzenie:
                 self.kolejka = f"{self.kolejka} {tekst}".strip()
                 log.info("%s: dopowiedzenie do kolejki: %s", self.nazwa, tekst[:120])
             elif len(_norm(tekst).split()) >= 2 and not same_wypelniacze(tekst):
+                if await self._obcy_w_mowie(tekst, zebrane_od):
+                    return
                 # 0.1.20: krotkie pytanie w trakcie mowy (nie przerwalo od razu) - po jego koncu odpowiadamy na nie
                 log.info("%s: pytanie w trakcie mowy - przerywam i odpowiadam: %s", self.nazwa, tekst[:60])
                 await self._przerwij_mowe()
@@ -889,6 +917,11 @@ class Urzadzenie:
             if sim == -1.0 and not stop:
                 return  # 0.1.34: w mikrofonie slychac samego Krzeslawa (echo) - nie sciszac, nie przerywac
             ten_sam = sim is not None and sim >= ODCISK_TEN_SAM
+            if self.odcisk_ref is not None and sim is not None and sim < ODCISK_OBCY_MOWA and not stop:
+                if time.monotonic() - self.cichy_log > 3:
+                    self.cichy_log = time.monotonic()
+                    log.info("%s: inny glos w trakcie mowy (odcisk %.2f) - nie sciszam: %s", self.nazwa, sim, nowe[:40])
+                return  # 0.1.36: dzieci / ktos obok - Krzeslaw mowi dalej do wywolujacego
             # 0.1.33: sciszanie juz przy glosie ponad GATE_DB (Radek z dalszej czesci kuchni nie przekraczal -22 dB
             # i Krzeslaw sie nie sciszal, log 18:51); samo przerwanie mowy dalej wymaga mocnego glosu (BARGE_DB)
             if ten_sam or (nowe.strip(" .,!?-") and not self.to_echo(nowe)
@@ -1144,6 +1177,22 @@ async def ws_urzadzenia(request: web.Request):
         await u.stt_zamknij()
         log.info("%s: rozlaczono", nazwa)
     return ws
+
+
+def _najglosniej_db(pcm: bytes, okno_s: float) -> float:
+    """0.1.36: RMS najglosniejszego okna (dBFS) - glos przy urzadzeniu vs daleki/cichy dzwiek."""
+    import numpy as np
+
+    a = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    n = int(MIC_RATE * okno_s)
+    if a.size == 0:
+        return -120.0
+    if a.size <= n:
+        e = float(np.mean(a * a))
+    else:
+        c = np.concatenate(([0.0], np.cumsum(a.astype(np.float64) ** 2)))
+        e = float(np.max(c[n:] - c[:-n]) / n)
+    return 10 * np.log10(e / 32768.0**2) if e > 0 else -120.0
 
 
 def wczytaj_odcisk_krz():

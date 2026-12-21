@@ -118,7 +118,9 @@ class Filtr:
 
     def koniec(self):
         t = self.buf.lstrip()
-        if self.tryb is None and t and not t.lower().startswith("[cisza") and not t.startswith("BRAK"):
+        # 0.1.36: samo "[" (urwany znacznik) nie idzie do glosnika (21.12 15:42 Krzeslaw "powiedzial" '[')
+        if self.tryb is None and t and not t.lower().startswith("[cisza") and not t.startswith("BRAK") \
+                and not (t.startswith("[") and "]" not in t):
             self.cel(t)
         self.buf = ""
 
