@@ -37,8 +37,53 @@ WEJSCIE_ZAKUPY = re.compile(r"\b(idziemy|idzmy|pojdziemy|jedziemy|jade|ide|robim
                             r"ogarnijmy|przygotujmy|ulozmy|planujemy|zaplanujmy)\b.{0,25}\b(na zakupy|zakupy|liste zakupow)"
                             r"|tryb zakup")
 # 0.1.49: koniec trybu zakupow deterministycznie (nie zalezy od tego, czy model zawola zakupy_koniec)
-KONIEC_ZAKUPY = re.compile(r"^(ok |dobra |dobrze |to )?(koniec|to wszystko|wszystko|wystarczy|konczymy|starczy)"
-                           r"( dziekuje| dzieki| na dzis| zakupow)?$")
+# 0.1.50: takze na koncu dluzszego zdania ("nie no, powiedzialem koniec. to wszystko."), bez "nie koniec" / "czy to wszystko"
+KONIEC_OGON = re.compile(r"(\bkoniec zakupow|(?<!nie )(?<!czy )\b(koniec|to (juz )?wszystko|konczymy))"
+                         r"( \|)?( dziekuje| dzieki| na dzis| na razie)?$")
+KONIEC_CALY = re.compile(r"^((ok|okej|dobra|dobrze|to|no|nie) )*(wystarczy|starczy|wszystko)"
+                         r"( dziekuje| dzieki| na dzis| na razie)?$")
+KONIEC_LUZ = set("nie no powiedzialem mowie mowilem ok okej dobra dobrze to juz koniec zakupow wszystko dziekuje dzieki "
+                 "krzeslaw krzeslawie tak na dzis razie konczymy wystarczy starczy i".split())
+# 0.1.50: dopowiedzenie zebrane, zanim Krzeslaw sie odezwal (server.py dokleja przed wypowiedzia)
+UWAGA_ZALEGLE = ("(To powiedziałem, zanim usłyszałem twoją ostatnią odpowiedź - odnosi się do wcześniejszej sprawy, "
+                 "nie do twojego ostatniego pytania.) ")
+NARZ_LISTY = ("lista_dodaj", "lista_usun", "zakupy_koniec")
+
+
+def _koniec_zakupow(wypowiedz: str) -> str:
+    """'' = rozmowa trwa; 'sam' = sama formula konca (bez modelu); 'tresc' = koniec po czyms jeszcze (model dopisuje)."""
+    b = _bez_ogonkow(wypowiedz)
+    n = " ".join(re.sub(r"[^a-z ]", " ", b).split())
+    # granice zdan zostaja jako "|": "nie, nie. Koniec." konczy, "to jeszcze nie koniec" nie
+    z = " ".join(re.sub(r"[^a-z |]", " ", re.sub(r"[.!?]+", " | ", b)).split()).strip(" |")
+    if not n or len(n.split()) > 12 or not (KONIEC_OGON.search(z) or KONIEC_CALY.match(n)):
+        return ""
+    return "sam" if all(w in KONIEC_LUZ for w in n.split()) else "tresc"
+
+
+def _pozycji(n: int) -> str:
+    return "pozycja" if n == 1 else "pozycje" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "pozycji"
+
+
+def _wylicz(x: list[str]) -> str:
+    return x[0] if len(x) == 1 else ", ".join(x[:-1]) + " i " + x[-1]
+
+
+def _zdania(t: str) -> list[str]:
+    return [z for z in re.split(r"(?<=[.!?])\s+", t.strip()) if z]
+
+
+def _przytnij(t: str) -> str:
+    """Najwyzej dwa zdania: pierwsze i ostatnie (pytanie zwykle stoi na koncu)."""
+    z = _zdania(t)
+    return t.strip() if len(z) <= 2 else f"{z[0]} {z[-1] if z[-1].endswith('?') else z[1]}"
+
+
+def _pytanie(t: str) -> str:
+    z = _zdania(t)
+    return z[-1] if z and z[-1].endswith("?") else ""
+
+
 ZAKUPY_DOMYSLNE = (
     "TRYB ZAKUPÓW. Prowadzisz z domownikiem rozmowę o liście zakupów do domu. Ty prowadzisz: na początek jednym-dwoma "
     "zdaniami mówisz, co już jest na liście i co według danych się kończy, i proponujesz pierwszą rzecz. Potem po "
@@ -453,7 +498,7 @@ class Lekki:
 
     # --- tryb zakupow (0.1.46) ---
     def _zakupy_start(self, zakupy: dict, skad: str):
-        zakupy.update(aktywny=True, zmiana=True, ts=time.time(), dodane=[], usuniete=[])
+        zakupy.update(aktywny=True, zmiana=True, ts=time.time(), dodane=[], usuniete=[], otwarte=False)
         zakupy.pop("kontekst", None)
         log.info("lekki: tryb zakupow WLACZONY (%s)", skad)
 
@@ -484,11 +529,14 @@ class Lekki:
 
     def _narzedzia_zakupow(self) -> list[dict]:
         poz = {"type": "array", "items": {"type": "object", "properties": {
-            "nazwa": {"type": "string", "description": "Krótka nazwa jak na liście, np. 'mleko', 'jajka', 'kawa ziarnista'."},
+            "nazwa": {"type": "string", "description": "Nazwa tak, jak powiedział domownik: konkretna ('mleko', 'kawa "
+                      "ziarnista') albo opisowa ('kilka rodzajów szynek', 'napój podobny do coli')."},
             "ilosc": {"type": "string", "description": "Ilość, gdy padła, np. '2', '2 litry', '10 sztuk'."}},
             "required": ["nazwa"]}}
         return [
-            {"name": "lista_dodaj", "description": "Dopisuje potwierdzone rzeczy do listy zakupów (od razu, po każdym 'tak').",
+            {"name": "lista_dodaj", "description": "Dopisuje rzeczy do listy zakupów. Wołaj od razu, gdy domownik wymienia, "
+             "co kupić - bez pytania o potwierdzenie - i podaj wszystkie rzeczy z jego wypowiedzi w jednym wywołaniu. "
+             "Rzecz już obecna na liście dostaje ilość, jeśli padła. Potwierdzenie mówi system, nie ty.",
              "input_schema": {"type": "object", "properties": {"pozycje": poz}, "required": ["pozycje"]}},
             {"name": "lista_usun", "description": "Usuwa rzecz z listy zakupów, gdy domownik się rozmyśli.",
              "input_schema": {"type": "object", "properties": {"nazwa": {"type": "string"}}, "required": ["nazwa"]}},
@@ -496,37 +544,77 @@ class Lekki:
              "input_schema": {"type": "object", "properties": {}}},
         ]
 
-    async def _zakupy_narzedzie(self, b: dict, zakupy: dict, lista: list[str], sym: bool) -> str:
+    async def _zakupy_narzedzie(self, b: dict, zakupy: dict, lista: list[str], sym: bool, rap: dict | None = None) -> str:
         ha, wej, nazwa = self.app["ha"], b.get("input") or {}, b["name"]
+        rap = rap if rap is not None else {}
         if nazwa == "zakupy_koniec":
             zakupy.update(aktywny=False, zmiana=True, zamknij=True)
             log.info("lekki: tryb zakupow ZAKONCZONY (dopisane: %s)", zakupy.get("dodane"))
             return "OK - tryb zakupów zakończony."
         if nazwa == "lista_dodaj":
-            jest = {_bez_ogonkow(x.split(" (", 1)[0]).strip() for x in lista}
-            dop, bylo = [], []
-            for p in wej.get("pozycje") or []:
+            # 0.1.50: model bywa niedokladny w ksztalcie wywolania (lista / jedna pozycja / sam tekst)
+            poz = wej.get("pozycje")
+            if isinstance(poz, (dict, str)):
+                poz = [poz]
+            if not poz and wej.get("nazwa"):
+                poz = [wej]
+            if not poz:
+                return "BRAK: puste wywołanie - podaj pozycje (nazwa, ilosc)."
+            jest = {_bez_ogonkow(x.split(" (", 1)[0]).strip(): x.split(" (", 1)[0] for x in lista}
+            dop, bylo, ilosci, bledy, zadania = [], [], [], [], []
+
+            async def usluga(co: str, dane: dict, n: str):
+                if sym:
+                    self.sym_akcje.append(f"todo.{co} {json.dumps(dane, ensure_ascii=False)}")
+                    return
+                await ha.komenda({"type": "call_service", "domain": "todo", "service": co, "service_data": dane,
+                                  "target": {"entity_id": LISTA_ZAKUPOW}}, timeout=15)
+
+            for p in poz:
+                p = {"nazwa": p} if isinstance(p, str) else (p or {})
                 n = str(p.get("nazwa", "")).strip()[:120]
+                il = str(p.get("ilosc") or "").strip()[:40]
                 if not n:
                     continue
-                if _bez_ogonkow(n) in jest:
-                    bylo.append(n)
+                k = _bez_ogonkow(n).strip()
+                if k in jest:
+                    if il:  # 0.1.50: "makaron, sześć paczek" przy makaronie już na liście - uzupełnij ilość
+                        zadania.append(("ilosc", n, il, usluga("update_item", {"item": jest[k], "description": f"ilość: {il}"}, n)))
+                    else:
+                        bylo.append(n)
                     continue
                 dane = {"item": n}
-                if str(p.get("ilosc", "")).strip():
-                    dane["description"] = f"ilość: {str(p['ilosc']).strip()[:40]}"
-                if sym:
-                    self.sym_akcje.append(f"todo.add_item {json.dumps(dane, ensure_ascii=False)}")
+                if il:
+                    dane["description"] = f"ilość: {il}"
+                jest[k] = n
+                zadania.append(("dop", n, il, usluga("add_item", dane, n)))
+            if zadania and not sym and getattr(self, "_brama", None):
+                await self._brama()
+            wyn = await asyncio.gather(*(z[3] for z in zadania), return_exceptions=True)
+            for (co, n, il, _), w in zip(zadania, wyn):
+                if isinstance(w, BaseException):
+                    if isinstance(w, asyncio.CancelledError):
+                        raise w
+                    log.warning("lekki: zakupy %s %r: %r", co, n, w)
+                    bledy.append(n)
+                elif co == "ilosc":
+                    ilosci.append(f"{n} {il}")
+                    for i, x in enumerate(lista):
+                        if _bez_ogonkow(x.split(" (", 1)[0]).strip() == _bez_ogonkow(n).strip():
+                            lista[i] = f"{x.split(' (', 1)[0]} (ilość: {il})"
                 else:
-                    if getattr(self, "_brama", None):
-                        await self._brama()
-                    await ha.komenda({"type": "call_service", "domain": "todo", "service": "add_item", "service_data": dane,
-                                      "target": {"entity_id": LISTA_ZAKUPOW}}, timeout=15)
-                jest.add(_bez_ogonkow(n))
-                lista.append(n)
-                dop.append(n + (f" ({dane['description']})" if "description" in dane else ""))
+                    lista.append(n + (f" (ilość: {il})" if il else ""))
+                    dop.append(n + (f" (ilość: {il})" if il else ""))
+                    rap.setdefault("dop", []).append(f"{n} {il}".strip())
             zakupy.setdefault("dodane", []).extend(dop)
-            return f"OK dopisane: {', '.join(dop) or '-'}" + (f"; już było na liście: {', '.join(bylo)}" if bylo else "")
+            rap.setdefault("bylo", []).extend(bylo)
+            rap.setdefault("ilosc", []).extend(ilosci)
+            rap.setdefault("blad", []).extend(bledy)
+            return (f"OK dopisane: {', '.join(dop) or '-'}"
+                    + (f"; ilość uzupełniona przy pozycji z listy: {', '.join(ilosci)}" if ilosci else "")
+                    + (f"; już było na liście (nic nie trzeba robić): {', '.join(bylo)}" if bylo else "")
+                    + (f"; BŁĄD, nie dopisane: {', '.join(bledy)}" if bledy else "")
+                    + ". Potwierdzenie mówi system - nie powtarzaj go.")
         if nazwa == "lista_usun":
             cel = _bez_ogonkow(str(wej.get("nazwa", "")))
             traf = next((x.split(" (", 1)[0] for x in lista if cel and cel in _bez_ogonkow(x)), None)
@@ -539,39 +627,99 @@ class Lekki:
                                   "service_data": {"item": traf}, "target": {"entity_id": LISTA_ZAKUPOW}}, timeout=15)
             lista[:] = [x for x in lista if not x.startswith(traf)]
             zakupy.setdefault("usuniete", []).append(traf)
+            if traf in (zakupy.get("dodane") or []):
+                zakupy["dodane"].remove(traf)
+            rap.setdefault("usun", []).append(traf)
             return f"OK usunięte: {traf}"
         return "BRAK: nieznane narzędzie."
+
+    @staticmethod
+    def _potwierdzenie(rap: dict) -> str:
+        """0.1.50: krotkie potwierdzenie z wyniku narzedzi (zamiast opisu modelu: 21:12 raport trwal 30 s)."""
+        z = []
+        dop, il, bylo, blad, usun = (rap.get(k) or [] for k in ("dop", "ilosc", "bylo", "blad", "usun"))
+        if dop:
+            z.append(f"Dopisane: {_wylicz(dop)}." if len(dop) <= 3 else f"Dopisane, {len(dop)} {_pozycji(len(dop))}.")
+        if il:
+            z.append(f"Ilość uzupełniona: {_wylicz(il)}.")
+        if bylo:
+            z.append(f"Już na liście: {_wylicz(bylo)}." if len(bylo) <= 3 else f"{len(bylo)} {_pozycji(len(bylo))} już było na liście.")
+        if usun:
+            z.append(f"Usunięte: {_wylicz(usun)}.")
+        if blad:
+            z.append(f"Nie udało się dopisać: {_wylicz(blad)}.")
+        return " ".join(z)
+
+    @staticmethod
+    def _pozegnanie(zakupy: dict) -> str:
+        n = len(zakupy.get("dodane") or [])
+        if not n:
+            return "Koniec zakupów."
+        return f"Koniec zakupów, w tej rozmowie {'doszła' if n == 1 else 'doszły' if _pozycji(n) == 'pozycje' else 'doszło'} {n} {_pozycji(n)}."
+
+    @staticmethod
+    def _sciaga(kont: dict) -> str:
+        """0.1.50: sciaga czytelnie i bez pokusy - rzeczy z koszykow osobno, z zakazem wspominania (otwarcie 17 s)."""
+        def nazwy(k):
+            return "; ".join(str(x.get("nazwa", ""))[:70] for x in (kont.get(k) or []) if isinstance(x, dict)) or "-"
+        koncza = "; ".join(str(x.get("nazwa", ""))[:70] for x in (kont.get("konczy_sie") or [])
+                           if isinstance(x, dict) and not x.get("juz_w_koszyku")) or "-"
+        return (f"KOŃCZY SIĘ (do zaproponowania): {koncza}\n"
+                f"KUPUJEMY REGULARNIE: {nazwy('regularne')}\n"
+                f"OSTATNIO KUPOWANE: {nazwy('historia')}\n"
+                f"JUŻ W KOSZYKACH SKLEPÓW (nie proponuj i nie wspominaj, chyba że domownik o nie zapyta): {nazwy('w_koszyku')}"
+                + (f"\nBŁĄD ŚCIĄGI: {kont['blad']}" if kont.get("blad") else ""))
 
     async def tura_zakupy(self, tekst, wypowiedz, hist, st, persona, sym, strumien, zakupy, t0) -> str:
         zakupy["ts"] = time.time()
         if sym:
             self.sym_akcje = []
+        zalegle = UWAGA_ZALEGLE in tekst  # 0.1.50
+        koniec = _koniec_zakupow(wypowiedz)
+        if koniec == "sam":  # 0.1.50: sama formula konca - bez modelu, od razu
+            zakupy.update(aktywny=False, zmiana=True, zamknij=True)
+            log.info("lekki: tryb zakupow ZAKONCZONY slowem (dopisane: %s)", zakupy.get("dodane"))
+            mowa = self._pozegnanie(zakupy)
+            if strumien:
+                f = Filtr(strumien)
+                f(mowa)
+                f.koniec()
+            hist.append({"role": "user", "content": wypowiedz})
+            hist.append({"role": "assistant", "content": mowa})
+            del hist[:-HIST_MAX]
+            log.info("lekki: tura ZAKUPY %.2f s, koniec bez modelu", time.monotonic() - t0)
+            return mowa
         # 0.1.49: bez prefiksu ciaglej rozmowy (jego reguly [cisza] zbijaly model: "nie, nie", "slyszales?" -> [cisza])
         tekst = ("(Tekst z rozpoznawania mowy - bywa przekrecony; rozumiesz go po brzmieniu, bez komentowania.) "
-                 + wypowiedz)
-        koniec = bool(KONIEC_ZAKUPY.match(re.sub(r"[^a-z ]", "", _bez_ogonkow(wypowiedz).lower()).strip()))
+                 + (UWAGA_ZALEGLE if zalegle else "") + wypowiedz)
         if koniec:
-            tekst += " (Domownik kończy zakupy: jednym zdaniem podsumuj, co dopisałeś, i zawołaj zakupy_koniec.)"
+            tekst += " (Domownik na końcu mówi, że to wszystko: dopisz, co jeszcze wymienił, i zawołaj zakupy_koniec.)"
+        if not zakupy.get("otwarte"):  # pierwsza tura trybu
+            zakupy["otwarte"] = True
+            tekst += (" (Początek trybu zakupów: jedno krótkie zdanie, ile pozycji jest na liście, i jedno pytanie "
+                      "z pierwszą propozycją. Nic o koszykach.)")
         kont, lista = await asyncio.gather(self._zakupy_kontekst(zakupy), self._lista())
         instr = (_wczytaj(PLIK_ZAKUPY, "") if os.path.exists(PLIK_ZAKUPY) else "") or ZAKUPY_DOMYSLNE
         stan = (f"LISTA ZAKUPÓW TERAZ: {'; '.join(lista) or '(pusta)'}\n"
                 f"DOPISANE W TEJ ROZMOWIE: {'; '.join(zakupy.get('dodane') or []) or '(nic)'}\n"
-                f"ŚCIĄGA (zapasy, historia, koszyki): {json.dumps(kont, ensure_ascii=False)[:3500]}")
+                f"LICZBA POZYCJI NA LIŚCIE: {len(lista)}\n"
+                f"{self._sciaga(kont)[:3500]}")
         system = [{"type": "text", "text": persona + "\n\n" + instr, "cache_control": {"type": "ephemeral"}},
                   {"type": "text", "text": self.dane(st) + "\n" + stan}]
         msgs = hist[-HIST_MAX:] + [{"role": "user", "content": tekst}]
         narz = self._narzedzia_zakupow() + self.narzedzia_routera()
-        mowa, uzyte = "", []
+        mowa, uzyte, powiedziane = "", [], []
+        f = Filtr(strumien) if strumien else None
         for _ in range(4):
             # 0.1.49: runda bez strumienia - mowimy dopiero tekst rundy bez narzedzi (zero dublowanych potwierdzen)
-            d = await self._api(system, msgs, narz, 700)
+            d = await self._api(system, msgs, narz, 900)
             runda_txt = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text")
             mowa = runda_txt
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
             msgs.append({"role": "assistant", "content": d["content"]})
-            wyniki = []
+            wyniki, rap = [], {}
             for b in uzycia:
                 uzyte.append(b["name"])
                 try:
@@ -579,19 +727,38 @@ class Lekki:
                         w = await self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""),
                                                    wypowiedz, st, sym)
                     else:
-                        w = await self._zakupy_narzedzie(b, zakupy, lista, sym)
+                        w = await self._zakupy_narzedzie(b, zakupy, lista, sym, rap)
                 except Exception as e:  # noqa: BLE001
                     w = f"BLAD: {e}"[:300]
+                    log.warning("lekki: zakupy %s: %r", b["name"], e)
+                # 0.1.50: wynik kazdego narzedzia w logu (21:12 nie dalo sie ustalic, czemu "marakuja" nie weszla)
+                log.info("lekki: zakupy %s %s -> %s", b["name"], json.dumps(b.get("input") or {}, ensure_ascii=False)[:200], w[:200])
                 wyniki.append({"type": "tool_result", "tool_use_id": b["id"], "content": w})
             msgs.append({"role": "user", "content": wyniki})
+            pot = self._potwierdzenie(rap)
+            if pot:  # 0.1.50: potwierdzenie od razu po zapisie, nie czeka na kolejna runde modelu
+                powiedziane.append(pot)
+                if f:
+                    f(pot + " ")
         mowa = mowa.strip()
         if koniec and zakupy.get("aktywny"):  # model nie zawolal zakupy_koniec - konczymy i tak
             zakupy.update(aktywny=False, zmiana=True, zamknij=True)
             log.info("lekki: tryb zakupow ZAKONCZONY slowem (dopisane: %s)", zakupy.get("dodane"))
-        if mowa and strumien and not mowa.lower().startswith("[cisza"):
-            f = Filtr(strumien)
-            f(mowa)
+        cisza = mowa.lower().startswith("[cisza")
+        if zakupy.get("zamknij"):  # tryb skonczyl sie w tej turze - pozegnanie ze skryptu
+            ogon = self._pozegnanie(zakupy)
+        elif cisza:
+            ogon = "" if powiedziane else mowa
+        elif all(n in NARZ_LISTY for n in uzyte):
+            # po dopisaniu z tekstu modelu zostaje najwyzej pytanie; bez narzedzi - najwyzej dwa zdania
+            ogon = _pytanie(mowa) if powiedziane else _przytnij(mowa)
+        else:
+            ogon = mowa  # odpowiedz specjalisty (pogoda, swiatlo) idzie w calosci
+        if f and ogon and not ogon.lower().startswith("[cisza"):
+            f(ogon)
+        if f and (powiedziane or (ogon and not ogon.lower().startswith("[cisza"))):
             f.koniec()
+        mowa = " ".join(powiedziane + [ogon]).strip()
         hist.append({"role": "user", "content": wypowiedz})
         hist.append({"role": "assistant", "content": mowa or "[cisza]"})
         del hist[:-HIST_MAX]

@@ -26,7 +26,7 @@ import aiohttp
 from aiohttp import web
 
 from godziny import zamien
-from lekki import Lekki
+from lekki import UWAGA_ZALEGLE, Lekki
 from odcisk import Odcisk
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -149,6 +149,11 @@ ODCISK_OBCY_MOWA = float(O.get("odcisk_obcy_mowa", 0.2))
 # Krzeslawa daje do wzorca Radka ok. 0,3 - pytanie dziecka przechodzilo (21.12 15:56: 3 przerwania)
 ODCISK_OBCY_SEG = float(O.get("odcisk_obcy_seg", 0.25))  # max z partiali wypowiedzi ponizej - to nie wywolujacy  # w trakcie mowy: ponizej - nie wywolujacy (dzieci 0,0-0,17)  # wzorca wywolujacego nie bierzemy z fragmentu podobnego do Krzeslawa  # podobienstwo do glosu Krzeslawa (zachety) - echo  # powyzej - na pewno wywolujacy (sciszanie / przerwanie)
 STOPY = set("stop czekaj poczekaj zaczekaj cisza przestań dość wystarczy krzesław".split())
+# 0.1.50 (21.12, rozmowa 21:08): glos wywolujacego nie ginie jako echo
+ODCISK_SWOJ = float(O.get("odcisk_swoj", 0.35))  # po mowie: od tylu to wywolujacy (Radek 0,39-0,91; echo i inni <= 0,2)
+POTAK = set("tak okej ok dobrze dobra jasne no mhm aha super pewnie".split())  # samo potakniecie
+ODP_KROTKIE = set("tak nie okej ok dobrze dobra jasne pewnie oba obie obydwa obydwie żadne żaden koniec".split())
+ODP_OGON_S = 1.2  # krotka odpowiedz liczy sie od ostatnich 1,2 s pytania Krzeslawa
 
 
 def wyglada_na_koniec(tekst: str) -> bool:
@@ -461,6 +466,12 @@ class Urzadzenie:
         self.zebrane_od: float | None = None  # 0.1.36: poczatek zebranych segmentow (odcisk przy pytaniu w trakcie mowy)
         self.odpal_task = None  # odliczanie konca tury
         self.kolejka = ""  # dopowiedzenia zebrane, gdy agent juz mysli
+        self.kolejka_ts = 0.0  # 0.1.50: kiedy doszlo ostatnie dopowiedzenie
+        self.seg_sim = None  # 0.1.50: podobienstwo ostatniego segmentu do wzorca wywolujacego (None = brak pomiaru)
+        self.wtracenie_ts = 0.0  # 0.1.50: ostatnie wejscie w slowo (to, co po nim, mowi czlowiek)
+        self.odp_dzwiek_ts = None  # 0.1.50: pierwszy dzwiek biezacej odpowiedzi
+        self.odp_gotowa = False  # 0.1.50: agent skonczyl - cala odpowiedz jest juz w kolejce do glosnika
+        self.ost_uz = ""  # 0.1.50: wypowiedz, na ktora teraz odpowiadamy
         self.mowa_ts = 0.0  # ostatni nowy partial (uzytkownik mowi)
         self.w_toku = ""  # 0.1.42: tekst, na ktory szykuje sie odpowiedz (jeszcze nie slychac)
         self.koniec_ocena: str | None = None  # 0.1.42: T/N z oceny sensu dla w_toku
@@ -629,6 +640,9 @@ class Urzadzenie:
             sk = od.podobne(krz, v)
             if sk < 0.15:
                 return  # pewnie ktos mowil razem z echem - nie psujemy wzorca
+            if self.odcisk_ref is not None and od.podobne(self.odcisk_ref, v) >= 0.30:
+                log.info("%s: to glos wywolujacego, nie echo - wzorca Krzeslawa nie ruszam", self.nazwa)
+                return  # 0.1.50: 21:13 "Nie, nie, nie. Koniec zakupow." Radka doliczylo sie do wzorca Krzeslawa
             self.app["odcisk_krz"] = od.dolicz(self.app["odcisk_krz"], v, 0.1)
             self.app["odcisk_krz_n"] = self.app.get("odcisk_krz_n", 0) + 1
             log.info("%s: wzorzec Krzeslawa doliczony z echa (%.2f, %d)", self.nazwa, sk, self.app["odcisk_krz_n"])
@@ -644,7 +658,7 @@ class Urzadzenie:
     def to_echo(self, tekst: str) -> bool:
         if not self.krz_tekst or not (self.mowi or time.monotonic() < self.echo_do):
             return False
-        slowa = _norm(tekst).split()
+        slowa = list(dict.fromkeys(_norm(tekst).split()))  # 0.1.50: "nie, nie, nie. Koniec zakupow." to nie echo
         if not slowa:
             return False
         ref = set(_norm(self.krz_tekst).split())
@@ -665,12 +679,23 @@ class Urzadzenie:
             self.segment, self.segment_ts = tekst, teraz
             self.partial_txt = ""
             return
-        if (self.mowi or teraz < self.echo_do) and not self.glos_blisko(max(self.segment_ts, teraz - 8), slabe=True):
+        # 0.1.50: trzy wyjatki od filtrow echa - glos wywolujacego (odcisk po mowie), wypowiedz po wejsciu w slowo
+        # (Krzeslaw juz milczy) i krotka odpowiedz na jego pytanie ("Tak." 21:10 zginelo jako echo)
+        swoj = (self.seg_sim is not None and self.seg_sim >= ODCISK_SWOJ
+                and (self.sk_ost is None or self.sk_ost < self.seg_sim))
+        po_wtr = teraz - self.wtracenie_ts < 6.0
+        odp = self._odp_na_pytanie(self.reszta(tekst), teraz)
+        czlowiek = swoj or po_wtr or odp
+        if czlowiek and (self.mowi or teraz < self.echo_do):
+            log.info("%s: nie echo (%s) - przyjmuje: %s", self.nazwa,
+                     "odcisk wywolujacego" if swoj else "po wejsciu w slowo" if po_wtr else "odpowiedz na pytanie", tekst[:80])
+        if (not czlowiek and (self.mowi or teraz < self.echo_do)
+                and not self.glos_blisko(max(self.segment_ts, teraz - 8), slabe=True)):
             log.info("%s: cichy glos w trakcie/tuz po mowie (echo) - pomijam: %s", self.nazwa, tekst[:80])
             self.segment, self.segment_ts = tekst, teraz
             self.partial_txt = ""
             return
-        if self.to_echo(self.reszta(tekst)):
+        if not czlowiek and self.to_echo(self.reszta(tekst)):
             log.info("%s: echo wlasnego glosu - pomijam: %s", self.nazwa, tekst[:80])
             self._ucz_krz(seg_od, teraz)
             self.segment, self.segment_ts = tekst, time.monotonic()
@@ -691,8 +716,44 @@ class Urzadzenie:
         self.anuluj_odpal()
         self.odpal_task = asyncio.create_task(self._odpal_po(czekaj))
 
+    def _odp_na_pytanie(self, tekst: str, teraz: float) -> bool:
+        """0.1.50: krotka odpowiedz (tak/nie/obie...) na pytanie, ktore Krzeslaw wlasnie konczy albo skonczyl."""
+        n = _norm(tekst).split()
+        if not n or len(n) > 2 or not all(w in ODP_KROTKIE for w in n):
+            return False
+        if not self.odp_gotowa or not self.krz_tekst.rstrip().endswith("?") or self.gra_do - teraz > ODP_OGON_S:
+            return False
+        if self.seg_sim is not None and self.seg_sim < ODCISK_OBCY_MOWA:
+            return False  # ktos inny (dziecko) albo powtorka bez glosu
+        ost = _norm(re.split(r"(?<=[.!?])\s+", self.krz_tekst.strip())[-1]).split()
+        return not any(w in ost for w in n)  # slowo z samego pytania to echo
+
+    def _wez_kolejke(self) -> str:
+        """0.1.50: dopowiedzenia z kolejki do nastepnej tury (same potakniecia przepadaja)."""
+        k, self.kolejka = self.kolejka, ""
+        if k and all(w in POTAK or w in WYPELNIACZE for w in _norm(k).split()):
+            log.info("%s: zalegle potakniecie - pomijam: %s", self.nazwa, k[:60])
+            return ""
+        return k
+
+    def _zbedne_dopowiedzenie(self, tekst: str) -> bool:
+        """0.1.50: krotkie dopowiedzenie w trakcie myslenia, ktore nie jest nowa trescia (21:08 "Okej." z konca
+        wlasnej wypowiedzi Radka wrocilo jako zgoda na kapsulki)."""
+        n = _norm(tekst).split()
+        if not n or len(n) > 2:
+            return False
+        b = _norm(self.ost_uz).split()
+        if b[-len(n):] == n:
+            log.info("%s: powtorka konca wypowiedzi - pomijam: %s", self.nazwa, tekst[:60])
+            return True
+        if self.seg_sim is not None and self.seg_sim < ODCISK_ODRZUC:
+            log.info("%s: krotkie dopowiedzenie innym glosem (odcisk %.2f) - pomijam: %s", self.nazwa, self.seg_sim, tekst[:60])
+            return True
+        return False
+
     def _obcy_glos(self, tekst: str, seg_od: float | None, teraz: float) -> bool:
         """0.1.34: True = wypowiedz innej osoby niz wywolujacy (pominac). Pierwsza po wybudzeniu ustawia wzorzec."""
+        self.seg_sim = None
         od = self.app.get("odcisk")
         if od is None or not od.dziala:
             return False
@@ -735,6 +796,7 @@ class Urzadzenie:
                          "-" if self.sk_ost is None else f"{self.sk_ost:.2f}", tekst[:60])
             return False
         stop = any(w in STOPY for w in slowa)
+        self.seg_sim = sim
         log.info("%s: odcisk %.2f, Krzeslaw %s (%.1f s): %s", self.nazwa, sim,
                  "-" if self.sk_ost is None else f"{self.sk_ost:.2f}", sek, tekst[:60])
         if sim < ODCISK_ODRZUC and sek >= 1.2 and len(slowa) >= 3 and not stop:
@@ -784,15 +846,24 @@ class Urzadzenie:
             return
         if self.odp_task and not self.odp_task.done():
             if not self.mowi:
+                if self._zbedne_dopowiedzenie(tekst):
+                    return
                 self.kolejka = f"{self.kolejka} {tekst}".strip()
+                self.kolejka_ts = time.monotonic()
                 log.info("%s: dopowiedzenie do kolejki: %s", self.nazwa, tekst[:120])
+            elif self._odp_na_pytanie(tekst, time.monotonic()):
+                # 0.1.50: odpowiedz padla na koncowce pytania - pojdzie jako nastepna tura, gdy Krzeslaw skonczy
+                self.kolejka = f"{self.kolejka} {tekst}".strip()
+                self.kolejka_ts = time.monotonic()
+                log.info("%s: odpowiedz na koncowce pytania - do kolejki: %s", self.nazwa, tekst[:60])
             elif len(_norm(tekst).split()) >= 2 and not same_wypelniacze(tekst):
                 if await self._obcy_w_mowie(tekst, zebrane_od):
                     return
                 # 0.1.20: krotkie pytanie w trakcie mowy (nie przerwalo od razu) - po jego koncu odpowiadamy na nie
                 log.info("%s: pytanie w trakcie mowy - przerywam i odpowiadam: %s", self.nazwa, tekst[:60])
+                k = self._wez_kolejke()
                 await self._przerwij_mowe()
-                self.odp_task = asyncio.create_task(self.odpowiedz(tekst))
+                self.odp_task = asyncio.create_task(self.odpowiedz(f"{k} {tekst}".strip()))
             else:
                 log.info("%s: krotki wtret w trakcie mowy - pomijam: %s", self.nazwa, tekst[:60])
             return
@@ -1065,7 +1136,12 @@ class Urzadzenie:
                                                            or (slowa >= 2 and self.glos_blisko(time.monotonic() - 1.5, 4))):
                 return
             log.info("%s: wejscie w slowo (%s)", self.nazwa, nowe[:40])
+            self.wtracenie_ts = time.monotonic()  # 0.1.50: segment po przerwaniu nie jest echem
+            k = self._wez_kolejke()
             await self._przerwij_mowe()
+            if k:  # 0.1.50: 21:12 "ser rozsypkowy" z kolejki przepadl przy przerwaniu
+                self.zebrane = f"{k} {self.zebrane}".strip()
+                log.info("%s: dopowiedzenie z kolejki dolaczone do nastepnej tury: %s", self.nazwa, k[:80])
             return
         if self.odp_task and not self.odp_task.done():
             if self.w_toku and not self.mowi and await self._dopowiada(tekst):
@@ -1133,9 +1209,10 @@ class Urzadzenie:
         self.w_toku = ""  # od teraz odpowiedz jest juz "wypowiedziana" - dopowiedzenie idzie zwyklym torem
 
     # --- odpowiedz ---
-    async def odpowiedz(self, tekst: str):
+    async def odpowiedz(self, tekst: str, zalegle: bool = False):
         t0 = time.monotonic()
         surowy = tekst
+        self.odp_gotowa, self.odp_dzwiek_ts, self.ost_uz = False, None, tekst  # 0.1.50
         self.w_toku, self.koniec_ocena = tekst, None  # 0.1.42
         if self.p_tury is None:  # 0.1.43: przy STT v3 ocene konca daje samo STT
             asyncio.create_task(self._ocen_koniec(tekst))
@@ -1156,6 +1233,8 @@ class Urzadzenie:
             return
         pierwsza, self.po_wybudzeniu = self.po_wybudzeniu, False
         uz = tekst  # surowe slowa uzytkownika (bramki 'wprost' lekkiego Krzeslawa)
+        if zalegle:  # 0.1.50: powiedziane, zanim Krzeslaw sie odezwal - nie jest odpowiedzia na jego ostatnie pytanie
+            tekst = UWAGA_ZALEGLE + tekst
         if not pierwsza:
             tekst = PREFIKS_DALEJ + tekst
         try:
@@ -1186,6 +1265,7 @@ class Urzadzenie:
                     "uslyszalem - odpowiedz jeszcze raz, lacznie na calosc. Nie wykonuj ponownie akcji, "
                     f"ktore juz wykonales.) {'' if pierwsza else PREFIKS_DALEJ}{dop}"
                 )
+            self.odp_gotowa = True  # 0.1.50
             mowa = (((wynik.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
             dalej = bool(wynik.get("continue_conversation"))
             t1 = time.monotonic()
@@ -1222,10 +1302,17 @@ class Urzadzenie:
             if not dalej:
                 self.conv_ts = time.monotonic()  # kontekst zostaje na nastepne wybudzenie
             if self.kolejka:  # 0.1.31: dopowiedzenie zebrane w trakcie - nastepna tura
-                dop, self.kolejka = self.kolejka, ""
-                log.info("%s: dopowiedzenie jako nastepna tura: %s", self.nazwa, dop[:120])
-                self.mowi = False
-                self.odp_task = asyncio.create_task(self.odpowiedz(dop))
+                # 0.1.50: zebrane przed pierwszym dzwiekiem tej odpowiedzi = zalegle; samo potakniecie przepada
+                # (21:08 "Okej." dopisalo kapsulki), tresc idzie z adnotacja, ze nie dotyczy ostatniego pytania
+                stare = self.odp_dzwiek_ts is not None and self.kolejka_ts < self.odp_dzwiek_ts
+                if stare:
+                    dop = self._wez_kolejke()
+                else:
+                    dop, self.kolejka = self.kolejka, ""
+                if dop:
+                    log.info("%s: dopowiedzenie jako nastepna tura%s: %s", self.nazwa, " (zalegle)" if stare else "", dop[:120])
+                    self.mowi = False
+                    self.odp_task = asyncio.create_task(self.odpowiedz(dop, zalegle=stare))
         except asyncio.CancelledError:
             log.info("%s: odpowiedz przerwana", self.nazwa)
             raise
@@ -1294,6 +1381,8 @@ class Urzadzenie:
                     continue
                 if pierwszy:
                     pierwszy = False
+                    if self.odp_dzwiek_ts is None:
+                        self.odp_dzwiek_ts = time.monotonic()  # 0.1.50
                     self.mowi = True
                     self.przycisz_do, self.g_akt = 0.0, 1.0
                     await self.faza_("replying")
