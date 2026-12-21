@@ -46,6 +46,25 @@ EL_KEY = (O.get("elevenlabs_api_key", "") or "").strip()
 VOICE = O.get("voice_id", "hIssydxXZ1WuDorjx6Ic")
 TTS_MODEL = O.get("tts_model", "eleven_v4_turbo")
 STT_MODEL = O.get("stt_model", "scribe_v2_realtime")
+# 0.1.43 (pomiar 21.12 na nagraniach z kuchni): scribe_v3_live daje tekst co ~0,3 s (v2 co ~1 s), przy kazdym
+# kawalku prawdopodobienstwo konca tury (koniec 0,6-0,8; pauza w srodku mysli 0,0-0,27) i lepszy tekst, gdy mowia
+# dwie osoby naraz. Przelaczenie bez wdrozenia: krzeslaw_config.json -> rozmowa_stt_model.
+STT_MODEL_V3 = O.get("stt_model_v3", "scribe_v3_live")
+STT_WCZESNY_P = float(O.get("stt_wczesny_p", 0.3))  # od tego prawdopodobienstwa zaczynamy liczyc odpowiedz
+P_KONIEC = float(O.get("p_koniec", 0.5))  # brama: powyzej - skonczyl (krotka cisza)
+P_URWANE = float(O.get("p_urwane", 0.15))  # brama: ponizej - urwal (dluga cisza)
+CISZE_MAX = int(O.get("cisze_max", 2))  # po tylu "nie do mnie" z rzedu rozmowa sie zamyka
+
+
+def stt_model() -> str:
+    try:
+        with open(KRZ_CFG) as f:
+            m = json.load(f).get("rozmowa_stt_model")
+        if isinstance(m, str) and m.startswith("scribe_"):
+            return m
+    except Exception:  # noqa: BLE001
+        pass
+    return STT_MODEL_V3
 STT_SILENCE = float(O.get("stt_silence_s", 0.6))
 PARTIAL_DOMKNIJ_S = float(O.get("partial_domknij_s", 1.4))
 AUDIO_LEAD_S = float(O.get("audio_lead_s", 0.3))
@@ -76,7 +95,7 @@ PREFIKS_STT = (
     "wentylacja, pompa ciepla, fotowoltaika, Sobieszewo. Gdy sensu nie da sie odczytac, popros krotko o powtorzenie. Glos ma zyc: dynamike i emocje dobieraj do tresci tagami audio z persony, smielej niz w komunikatach - takze w krotkich odpowiedziach.) "
 )
 # 0.1.13: koniec tury jak w trybie rozmowy Claude - po zakonczonym zdaniu krotko, po urwanym dluzej
-KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.15))  # 0.1.42: start liczenia odpowiedzi (mowa czeka na brame)
+KONIEC_PELNY_S = float(O.get("koniec_pelny_s", 0.05))  # 0.1.42: start liczenia odpowiedzi (mowa czeka na brame)
 KONIEC_NIEPELNY_S = float(O.get("koniec_niepelny_s", 1.0))
 # 0.1.42: brama mowy - odpowiedz liczy sie od razu, ale glos (i akcje) rusza dopiero po ciszy uzytkownika;
 # dlugosc ciszy z oceny sensu (model: T skonczyl / N urwal). Dopowiedzenie przed glosem = odpowiedz do kosza.
@@ -451,6 +470,11 @@ class Urzadzenie:
         self.odcisk_ref = None  # wzorzec glosu wywolujacego (sesja)
         self.sim_ost = (0.0, None)
         self.d_log_ost = ""
+        self.p_tury: float | None = None  # 0.1.43: prawdopodobienstwo konca tury z STT (v3)
+        self.p_tury_ts = 0.0
+        self.stt_v3_blad = False  # v3 odrzucony - do konca sesji dodatku v2
+        self.stt_jest_v3 = False
+        self.cisze = 0  # ile razy z rzedu model uznal, ze to nie do niego
         self.seg_sims: list[tuple[float, float]] = []  # 0.1.38: (czas, podobienstwo) partiali w trakcie mowy
         self.sk_ost = None  # 0.1.35: podobienstwo ostatniego okna do glosu Krzeslawa
         self.duck_task = None
@@ -465,13 +489,26 @@ class Urzadzenie:
         if time.monotonic() - self.segment_ts > 6:
             return False
         n, b = _norm(tekst), _norm(self.segment)
-        return bool(b) and (n == b or b.startswith(n))
+        if not b:
+            return False
+        if n == b or b.startswith(n):
+            return True
+        # 0.1.43: v3 poprawia tekst na biezaco ("jest-- mojej" -> "jest o mojej") - to ta sama wypowiedz, nie nowa mowa
+        nw, bw = n.split(), b.split()
+        if len(nw) <= len(bw) and _podobne(nw, bw[: len(nw)]) >= 0.8:
+            return True
+        ok, nowe = _dopasuj(tekst, self.segment)
+        return ok and not nowe
 
     def reszta(self, tekst: str) -> str:
         """Jesli STT rozszerzyl juz zamkniety segment, zwraca tylko nowa czesc."""
         b = _norm(self.segment)
-        if b and time.monotonic() - self.segment_ts < 10 and _norm(tekst).startswith(b + " "):
-            return " ".join(tekst.split()[len(self.segment.split()):]).lstrip(" ,.!?-")
+        if b and time.monotonic() - self.segment_ts < 10:
+            if _norm(tekst).startswith(b + " "):
+                return " ".join(tekst.split()[len(self.segment.split()):]).lstrip(" ,.!?-")
+            ok, nowe = _dopasuj(tekst, self.segment)  # 0.1.43: poczatek lekko poprawiony przez STT
+            if ok:
+                return nowe
         return tekst
 
     def uzytkownik_mowi(self) -> bool:
@@ -800,15 +837,22 @@ class Urzadzenie:
         if time.monotonic() < self.stt_blokada_do:
             return
         self.otwiera = True
+        model = STT_MODEL if self.stt_v3_blad else stt_model()
+        self.stt_jest_v3 = model.startswith("scribe_v3")
+        self.p_tury = None
         url = (
             "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
-            f"?model_id={STT_MODEL}&audio_format=pcm_{MIC_RATE}&language_code=pl"
-            f"&commit_strategy=vad&vad_silence_threshold_secs={STT_SILENCE}"
+            f"?model_id={model}&audio_format=pcm_{MIC_RATE}&language_code=pl"
+            f"&vad_silence_threshold_secs={STT_SILENCE}"
+            + (f"&commit_strategy=turn_prediction&eager_end_of_turn_threshold={STT_WCZESNY_P}"
+               if self.stt_jest_v3 else "&commit_strategy=vad")
         )
+        self.stt_od = time.monotonic()
         try:
             self.stt = await self.app["http"].ws_connect(url, headers={"xi-api-key": EL_KEY}, heartbeat=20)
             self.stt_task = asyncio.create_task(self.stt_czytaj(self.stt))
-            log.info("%s: STT otwarte (%d ramek z bufora)", self.nazwa, len(self.bufor))
+            log.info("%s: STT otwarte (%d ramek z bufora)%s", self.nazwa, len(self.bufor),
+                     "" if self.stt_jest_v3 else f" [{model}]")
         finally:
             self.otwiera = False
         bufor, self.bufor = self.bufor, []
@@ -869,6 +913,19 @@ class Urzadzenie:
                 d = json.loads(m.data)
                 typ = d.get("message_type", "")
                 tekst = (d.get("text") or "").strip()
+                if "turn_probability" in d:
+                    try:
+                        self.p_tury, self.p_tury_ts = float(d["turn_probability"]), time.monotonic()
+                    except (TypeError, ValueError):
+                        pass
+                if typ == "eager_end_of_turn" and tekst:
+                    # 0.1.43: STT ocenia, ze to raczej koniec tury - zamykamy segment od razu (odpowiedz zaczyna
+                    # sie liczyc), glos i tak czeka na brame; gdy padna kolejne slowa, odpowiedz idzie do kosza
+                    if self.ten_sam(tekst):
+                        continue
+                    self.anuluj_pilnowanie()
+                    self.koniec_segmentu(tekst, f"wczesny koniec p={self.p_tury if self.p_tury is not None else -1:.2f}")
+                    continue
                 if typ == "partial_transcript" and tekst:
                     self.d_partiale += 1
                     self.d_ostatni = tekst
@@ -888,8 +945,12 @@ class Urzadzenie:
                         continue
                     await self.mowa_wykryta(tekst, wymus=True)
                     self.koniec_segmentu(tekst, "cisza")
-                elif typ in ("error", "auth_error", "quota_exceeded", "input_error") or typ.endswith("_error"):
+                elif typ in ("error", "auth_error", "quota_exceeded", "input_error", "invalid_request") \
+                        or typ.endswith("_error"):
                     log.warning("%s: STT %s", self.nazwa, d)
+                    if self.stt_jest_v3 and not self.d_partiale and "auth" not in typ and typ != "quota_exceeded":
+                        self.stt_v3_blad = True  # 0.1.43: v3 nie przyjety - nastepne otwarcie na v2
+                        log.warning("%s: STT v3 odrzucony - wracam do %s", self.nazwa, STT_MODEL)
                     if typ in ("auth_error", "quota_exceeded") or "auth" in typ:
                         self.stt_blokada_do = time.monotonic() + STT_BLOKADA_S
                         await self.tekst({"type": "error", "audible": True, "message": f"STT {typ}"})
@@ -1047,10 +1108,18 @@ class Urzadzenie:
         """0.1.42: czekaj z glosem (i akcjami) na cisze uzytkownika; jej dlugosc z oceny sensu."""
         t0 = time.monotonic()
         while time.monotonic() - t0 < BRAMA_MAX_S:
-            potrzeba = {"T": BRAMA_PEWNY_S, "N": BRAMA_URWANY_S}.get(self.koniec_ocena or "", BRAMA_DOMYSLNA_S)
+            p = self.p_tury if (self.p_tury is not None and time.monotonic() - self.p_tury_ts < 8) else None
+            if p is not None:  # 0.1.43: ocena konca tury prosto z STT (v3)
+                potrzeba = BRAMA_PEWNY_S if p >= P_KONIEC else BRAMA_URWANY_S if p < P_URWANE else BRAMA_DOMYSLNA_S
+            else:
+                potrzeba = {"T": BRAMA_PEWNY_S, "N": BRAMA_URWANY_S}.get(self.koniec_ocena or "", BRAMA_DOMYSLNA_S)
             if time.monotonic() - self.mowa_ts >= potrzeba:
                 break
             await asyncio.sleep(0.05)
+        if self.w_toku:
+            log.info("%s: brama: p=%s, cisza %.2f s, czekalem %.2f s", self.nazwa,
+                     "-" if self.p_tury is None else f"{self.p_tury:.2f}", time.monotonic() - self.mowa_ts,
+                     time.monotonic() - t0)
         self.w_toku = ""  # od teraz odpowiedz jest juz "wypowiedziana" - dopowiedzenie idzie zwyklym torem
 
     # --- odpowiedz ---
@@ -1058,7 +1127,8 @@ class Urzadzenie:
         t0 = time.monotonic()
         surowy = tekst
         self.w_toku, self.koniec_ocena = tekst, None  # 0.1.42
-        asyncio.create_task(self._ocen_koniec(tekst))
+        if self.p_tury is None:  # 0.1.43: przy STT v3 ocene konca daje samo STT
+            asyncio.create_task(self._ocen_koniec(tekst))
         if self.po_klipie:
             self.po_klipie = False
             tekst = usun_klip(tekst)
@@ -1104,10 +1174,18 @@ class Urzadzenie:
             t1 = time.monotonic()
             log.info("%s: agent %.2f s: %s", self.nazwa, t1 - t0, mowa)
             if "[cisza]" in mowa.lower() or _norm(mowa) in ("", "cisza"):
+                self.cisze += 1
+                if self.cisze < CISZE_MAX:
+                    # 0.1.43: jedno "nie do mnie" nie zamyka rozmowy (21.12: zle rozpoznane zdanie Radka ja zamknelo)
+                    log.info("%s: nie do mnie - milcze, slucham dalej", self.nazwa)
+                    await self.faza_("idle", followup=True)
+                    return
                 log.info("%s: nie do mnie - milcze i koncze rozmowe", self.nazwa)
+                self.cisze = 0
                 await self.faza_("idle", followup=False)
                 asyncio.create_task(self.dzwiek_zamkniecia())
                 return
+            self.cisze = 0
             do_syntezy = "" if wynik.get("powiedziane") else oczysc(mowa)
             if do_syntezy:
                 await self.brama()
@@ -1262,6 +1340,7 @@ async def ws_urzadzenia(request: web.Request):
                 await u.przerwij(nowa_sesja=True)
                 u.po_wybudzeniu = True
                 u.odcisk_ref, u.seg_od = None, None  # 0.1.34: nowy wywolujacy - nowy wzorzec glosu
+                u.cisze = 0
                 if u.stt is None or u.stt.closed:
                     u.bufor = []
                 asyncio.create_task(u.stt_otworz())
@@ -1381,6 +1460,30 @@ KLIPY_TEKSTY: list[str] = []  # znormalizowane teksty zachet (do wyciecia z tran
 KLIPY_CACHE = "/data/klipy_teksty.json"
 
 
+def _dopasuj(tekst: str, segment: str):
+    """0.1.43: (to ten sam segment, ew. poprawiony przez STT; nowe slowa dopowiedziane na koncu)."""
+    import difflib
+
+    nw, bw = _norm(tekst).split(), _norm(segment).split()
+    if not nw or not bw:
+        return False, ""
+    bl = [m for m in difflib.SequenceMatcher(None, nw, bw, autojunk=False).get_matching_blocks() if m.size]
+    if not bl or sum(m.size for m in bl) / len(bw) < 0.75:
+        return False, ""
+    o = bl[-1]
+    ile = (len(nw) - (o.a + o.size)) - (len(bw) - (o.b + o.size))
+    if ile <= 0:
+        return True, ""
+    slowa = [t for t in tekst.split() if _norm(t)]
+    return True, " ".join(slowa[-ile:]).lstrip(" ,.!?-")
+
+
+def _podobne(a: list, b: list) -> float:
+    import difflib
+
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() if a and b else 0.0
+
+
 def _norm(t: str) -> str:
     t = t.lower()
     t = re.sub(r"[^\w\s]", " ", t)
@@ -1461,6 +1564,23 @@ async def test_stt(app: web.Application, klucz: str) -> str:
         return repr(e)
 
 
+async def test_stt_v3(app: web.Application):
+    """0.1.43: czy konto przyjmuje model v3 z przewidywaniem konca tury (wynik tylko w logu)."""
+    m = stt_model()
+    if not m.startswith("scribe_v3"):
+        log.info("STT: model %s (v3 wylaczony w konfiguracji)", m)
+        return
+    url = (f"wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id={m}&audio_format=pcm_{MIC_RATE}"
+           f"&language_code=pl&vad_silence_threshold_secs={STT_SILENCE}&commit_strategy=turn_prediction"
+           f"&eager_end_of_turn_threshold={STT_WCZESNY_P}")
+    try:
+        async with app["http"].ws_connect(url, headers={"xi-api-key": EL_KEY}, timeout=10) as ws:
+            msg = await ws.receive(timeout=10)
+            log.info("STT %s: %s", m, str(msg.data)[:160])
+    except Exception as e:  # noqa: BLE001
+        log.warning("STT %s: test nieudany: %r", m, e)
+
+
 async def autotest(app: web.Application):
     global EL_KEY
     try:
@@ -1478,6 +1598,7 @@ async def autotest(app: web.Application):
         if "session_started" in wynik:
             EL_KEY = k
             log.info("Uzywam klucza: %s", nazwa)
+            await test_stt_v3(app)
             return
     log.error("Zaden klucz ElevenLabs nie przechodzi STT - rozmowa ciagla nie zadziala")
 
@@ -1526,6 +1647,8 @@ _PODGLAD_WZORY = [  # (fragment komunikatu w logu, znacznik w historii)
     ("mowie do ", "🔊 Krzesław"),
     ("porzucam szykowana", "↺ mówisz dalej"),
     ("koniec wypowiedzi: ", "⏱ ocena końca"),
+    ("brama: ", "⏱ koniec tury"),
+    ("nie do mnie", "· nie do mnie"),
     ("wyciety tekst zachety", "· zachęta"),
     ("dzwiek zamkniecia mikrofonu", "■ mikrofon zamknięty"),
     ("STT otwarte", "● mikrofon otwarty"),
