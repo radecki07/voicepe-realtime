@@ -182,14 +182,29 @@ class Lekki:
         log.info("lekki: grupy %s; bez grupy: %s", {k: len(v["encje"]) + len(v["skrypty"]) for k, v in grupy.items()}, bez)
 
     # --- API ---
+    def _bez_myslenia(self, body: dict) -> dict:
+        # 0.1.40: model myslal przed odpowiedzia (bloki thinking) - glos ma odpowiadac od razu
+        if getattr(self, "myslenie_off", True):
+            body["thinking"] = {"type": "disabled"}
+        return body
+
+    def _myslenie_odrzucone(self, status: int, tekst: str) -> bool:
+        if status == 400 and getattr(self, "myslenie_off", True) and "thinking" in tekst:
+            log.warning("lekki: API nie przyjmuje thinking=disabled - wracam do domyslnego: %s", tekst[:160])
+            self.myslenie_off = False
+            return True
+        return False
+
     async def _api(self, system, messages, tools, max_tokens=500) -> dict:
-        body = {"model": self.model, "max_tokens": max_tokens, "system": system, "messages": messages}
+        body = self._bez_myslenia({"model": self.model, "max_tokens": max_tokens, "system": system, "messages": messages})
         if tools:
             body["tools"] = tools
         h = {"x-api-key": self.klucz, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         async with self.app["http"].post(API, json=body, headers=h, timeout=30) as r:
             d = await r.json()
             if r.status != 200:
+                if self._myslenie_odrzucone(r.status, json.dumps(d)):
+                    return await self._api(system, messages, tools, max_tokens)
                 raise RuntimeError(f"Anthropic {r.status}: {str(d)[:200]}")
             return d
 
@@ -197,14 +212,18 @@ class Lekki:
         """0.1.31: jak _api, ale strumieniowo - kazdy kawalek tekstu od razu do na_tekst (mowa w trakcie myslenia)."""
         if na_tekst is None:
             return await self._api(system, messages, tools, max_tokens)
-        body = {"model": self.model, "max_tokens": max_tokens, "system": system, "messages": messages, "stream": True}
+        body = self._bez_myslenia({"model": self.model, "max_tokens": max_tokens, "system": system, "messages": messages,
+                                   "stream": True})
         if tools:
             body["tools"] = tools
         h = {"x-api-key": self.klucz, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         bloki: dict[int, dict] = {}
         async with self.app["http"].post(API, json=body, headers=h, timeout=30) as r:
             if r.status != 200:
-                raise RuntimeError(f"Anthropic {r.status}: {(await r.text())[:200]}")
+                t = await r.text()
+                if self._myslenie_odrzucone(r.status, t):
+                    return await self._api_s(system, messages, tools, max_tokens, na_tekst)
+                raise RuntimeError(f"Anthropic {r.status}: {t[:200]}")
             async for linia in r.content:
                 linia = linia.decode("utf-8", "replace").strip()
                 if not linia.startswith("data:"):
@@ -223,6 +242,10 @@ class Lekki:
                         na_tekst(dl["text"])
                     elif dl.get("type") == "input_json_delta":
                         b["_json"] += dl.get("partial_json", "")
+                    elif dl.get("type") == "thinking_delta":  # 0.1.40: blok myslenia musi wrocic do API kompletny
+                        b["thinking"] = b.get("thinking", "") + dl.get("thinking", "")
+                    elif dl.get("type") == "signature_delta":
+                        b["signature"] = dl.get("signature", "")
                 elif typ == "content_block_stop":
                     b = bloki[ev["index"]]
                     if b.get("type") == "tool_use":
