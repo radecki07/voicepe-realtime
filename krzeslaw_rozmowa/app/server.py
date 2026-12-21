@@ -98,6 +98,7 @@ BARGE_DB = float(O.get("barge_db", -22.0))
 GATE_DB = float(O.get("gate_db", -30.0))
 # 0.1.34: odcisk glosu - wzorzec z pierwszej wypowiedzi po wybudzeniu; obcy glos (dziecko, tlo) jest pomijany,
 # glos wywolujacego scisza/przerywa Krzeslawa nawet z dalszej czesci kuchni. Progi: cosinus CAM++.
+PARTIALE_LOG = bool(O.get("partiale_log", True))  # 0.1.39: kazdy partial STT w logu
 ODCISK_ODRZUC = float(O.get("odcisk_odrzuc", 0.25))  # 0.1.38: dziecko po mowie dalo 0,20, Radek 0,41-0,65  # ponizej - inny mowca (przy >= 1,2 s mowy i >= 3 slowach)
 ODCISK_TEN_SAM = float(O.get("odcisk_ten_sam", 0.33))
 ODCISK_KRZ = float(O.get("odcisk_krz", 0.45))
@@ -440,6 +441,7 @@ class Urzadzenie:
         self.seg_od: float | None = None  # poczatek biezacego segmentu mowy
         self.odcisk_ref = None  # wzorzec glosu wywolujacego (sesja)
         self.sim_ost = (0.0, None)
+        self.d_log_ost = ""
         self.seg_sims: list[tuple[float, float]] = []  # 0.1.38: (czas, podobienstwo) partiali w trakcie mowy
         self.sk_ost = None  # 0.1.35: podobienstwo ostatniego okna do glosu Krzeslawa
         self.duck_task = None
@@ -860,6 +862,9 @@ class Urzadzenie:
                 if typ == "partial_transcript" and tekst:
                     self.d_partiale += 1
                     self.d_ostatni = tekst
+                    if PARTIALE_LOG and tekst != self.d_log_ost:
+                        self.d_log_ost = tekst  # 0.1.39: podglad tego, co rozumie STT (test Radka 21.12)
+                        log.info("%s: STT> %s", self.nazwa, tekst[-120:])
                     if self.ten_sam(tekst):
                         continue  # powtorka zamknietego segmentu
                     self.mowa_ts = time.monotonic()
