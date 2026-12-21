@@ -113,7 +113,9 @@ NIEDOKONCZONE = set(
 WYPELNIACZE = set("yy yyy eee ee em mmm hmm mhm yhm uhm no aha".split())
 # 0.1.17: przyciszanie jak w trybie rozmowy Claude - glos uzytkownika w trakcie mowy Krzeslawa
 # sciasza go o DUCK_DB; wraca do pelnej glosnosci po DUCK_HOLD_S ciszy, pelne wejscie w slowo = stop
-DUCK_DB = float(O.get("duck_db", -12.0))
+# 0.1.45 (Radek 21.12): przyciszanie domyslnie wylaczone (duck_db 0) - przy glosniejszym glosniku (kuchnia + halas)
+# echo Krzeslawa mialo odcisk 0.41-0.43 (< prog 0.45) i Krzeslaw przyciszal sam siebie. Wejscie w slowo dziala dalej (stop po tresci STT).
+DUCK_DB = float(O.get("duck_db", 0.0))
 DUCK_HOLD_S = float(O.get("duck_hold_s", 1.5))
 DUCK_POWROT_S = float(O.get("duck_powrot_s", 0.5))  # 0.1.20: plynny powrot do pelnej glosnosci
 # 0.1.19: bramka glosnosci - echo Krzeslawa w mikrofonie ma ok. -28..-40 dBFS, glos przy urzadzeniu -18..-26
@@ -131,7 +133,10 @@ ODCISK_TEN_SAM = float(O.get("odcisk_ten_sam", 0.33))
 ODCISK_KRZ = float(O.get("odcisk_krz", 0.45))
 # 0.1.35: wzorzec Krzeslawa uczony z echa w mikrofonie ReSpeakera (czysty glos zachet nie pasowal: 0,24-0,28);
 # pomiar 19:09: echo Krzeslawa 0,35-0,53, Radek 0,20 (do wzorca echa), Radek-Radek 0,41
-PLIK_KRZ = "/homeassistant/scripts_python/krzeslaw_odcisk_krz.json"
+# 0.1.45: /homeassistant jest zamontowany ro (zapis padal OSError 30) - wzorzec uczony z echa zapisujemy w /share;
+# odczyt: najpierw /share, potem stary plik z /homeassistant (ziarno z 20.12).
+PLIK_KRZ = "/share/krzeslaw_rozmowa/odcisk_krz.json"
+PLIK_KRZ_ZIARNO = "/homeassistant/scripts_python/krzeslaw_odcisk_krz.json"
 ODCISK_KRZ_PEWNY = float(O.get("odcisk_krz_pewny", 0.45))  # po mowie: pomijamy segment tylko przy pewnym echu
 ODCISK_WZORZEC_MAX_KRZ = 0.45
 # 0.1.36 (pomiar 21.12 15:40): echo po AEC zalezy od glosnosci (wzorzec z 0,2 dawal echu przy 0,75 tylko 0,08-0,46,
@@ -1389,7 +1394,8 @@ def wczytaj_odcisk_krz():
     try:
         import numpy as np
 
-        with open(PLIK_KRZ, encoding="utf-8") as f:
+        sciezka = PLIK_KRZ if os.path.exists(PLIK_KRZ) else PLIK_KRZ_ZIARNO
+        with open(sciezka, encoding="utf-8") as f:
             v = np.array(json.load(f)["wektor"], dtype=np.float32)
         n = float(np.linalg.norm(v))
         return v / n if v.size == 512 and n > 0 else None
@@ -1399,6 +1405,7 @@ def wczytaj_odcisk_krz():
 
 def zapisz_odcisk_krz(v):
     try:
+        os.makedirs(os.path.dirname(PLIK_KRZ), exist_ok=True)
         tmp = PLIK_KRZ + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"zrodlo": "echo z mikrofonu ReSpeakera (uczone na biezaco)",
