@@ -77,6 +77,8 @@ AGENT = O.get("agent_id", "conversation.claude_conversation")
 PORT = int(O.get("websocket_port", 8090))
 TOKEN = O.get("device_token", "")
 FOLLOW_MS = int(O.get("follow_up_ms", 8000))
+# 0.1.46 (Radek 21.12): w trybie zakupow mikrofon czeka dlugo - Krzeslaw pyta, domownik zaglada do lodowki
+ZAKUPY_FOLLOW_MS = int(O.get("zakupy_follow_ms", 45000))
 GAIN_DB = float(O.get("gain_db", 0.0))
 BARGE_MIN_CHARS = int(O.get("barge_in_min_chars", 6))
 # 0.1.16: tury bez slowa wybudzenia (okno kontynuacji) - agent ocenia, czy to do niego
@@ -482,6 +484,7 @@ class Urzadzenie:
         self.stt_v3_blad = False  # v3 odrzucony - do konca sesji dodatku v2
         self.stt_jest_v3 = False
         self.cisze = 0  # ile razy z rzedu model uznal, ze to nie do niego
+        self.zakupy: dict = {}  # 0.1.46: stan trybu zakupow lekkiego Krzeslawa (aktywny, ts, kontekst, dodane)
         self.seg_sims: list[tuple[float, float]] = []  # 0.1.38: (czas, podobienstwo) partiali w trakcie mowy
         self.sk_ost = None  # 0.1.35: podobienstwo ostatniego okna do glosu Krzeslawa
         self.duck_task = None
@@ -1144,7 +1147,7 @@ class Urzadzenie:
         if len(tekst.strip(" .,!?-")) < 2:
             log.info("%s: po wycieciu zachety nic nie zostalo - slucham dalej", self.nazwa)
             return
-        if _norm(tekst) in ZAMKNIJ:
+        if _norm(tekst) in ZAMKNIJ and not self.zakupy.get("aktywny"):
             # 0.1.44: "koniec" / "to wszystko" zamyka mikrofon od razu, bez czekania na koniec okna rozmowy
             await self.brama()  # gdyby jednak mowil dalej, tura zostanie porzucona jak kazda inna
             log.info("%s: koniec rozmowy na zyczenie (%s) - zamykam mikrofon", self.nazwa, tekst[:40])
@@ -1189,7 +1192,7 @@ class Urzadzenie:
             log.info("%s: agent %.2f s: %s", self.nazwa, t1 - t0, mowa)
             if "[cisza]" in mowa.lower() or _norm(mowa) in ("", "cisza"):
                 self.cisze += 1
-                if self.cisze < CISZE_MAX:
+                if self.cisze < CISZE_MAX or self.zakupy.get("aktywny"):
                     # 0.1.43: jedno "nie do mnie" nie zamyka rozmowy (21.12: zle rozpoznane zdanie Radka ja zamknelo)
                     log.info("%s: nie do mnie - milcze, slucham dalej", self.nazwa)
                     await self.faza_("idle", followup=True)
@@ -1210,6 +1213,11 @@ class Urzadzenie:
                 if zostalo > 0:
                     await asyncio.sleep(zostalo + 0.15)
             # rozmowa ciagla: po kazdej odpowiedzi mikrofon zostaje otwarty (okno follow_up_ms)
+            if self.zakupy.pop("zamknij", False):  # 0.1.46: koniec trybu zakupow - podsumowanie powiedziane, zamykamy
+                log.info("%s: koniec trybu zakupow - zamykam mikrofon", self.nazwa)
+                await self.faza_("idle", followup=False)
+                asyncio.create_task(self.dzwiek_zamkniecia())
+                return
             await self.faza_("idle", followup=True)
             if not dalej:
                 self.conv_ts = time.monotonic()  # kontekst zostaje na nastepne wybudzenie
@@ -1235,8 +1243,13 @@ class Urzadzenie:
             try:
                 mowa = await self.app["lekki"].tura(tekst, uz, self.lekki_hist,
                                                     mowca.zdanie if zapowiedzi_wl() else None, strumien=mowca.dodaj,
-                                                    brama=self.brama)
+                                                    brama=self.brama, zakupy=self.zakupy)
                 await mowca.koniec()
+                if self.zakupy.pop("zmiana", False):  # 0.1.46: okno mikrofonu po odpowiedzi - dlugie w trybie zakupow
+                    ms = ZAKUPY_FOLLOW_MS if self.zakupy.get("aktywny") else FOLLOW_MS
+                    await self.tekst({"type": "hello", "follow_up_ms": ms})
+                    log.info("%s: tryb zakupow %s - okno mikrofonu %d ms", self.nazwa,
+                             "wlaczony" if self.zakupy.get("aktywny") else "wylaczony", ms)
             except BaseException:
                 mowca.anuluj()
                 raise
@@ -1750,11 +1763,17 @@ async def test_lekki(request: web.Request):
         zap.append(t)
 
     t0 = time.monotonic()
+    zak, hist = None, []
+    if request.query.get("zakupy"):  # 0.1.46: rozmowa zakupowa na sucho, stan trzymany miedzy wywolaniami
+        if request.query.get("reset") or "lekki_test" not in request.app:
+            request.app["lekki_test"] = {"zakupy": {}, "hist": []}
+        zak, hist = request.app["lekki_test"]["zakupy"], request.app["lekki_test"]["hist"]
     try:
-        odp = await request.app["lekki"].tura(PREFIKS_STT + q, q, [], mow, sym=True)
+        odp = await request.app["lekki"].tura(PREFIKS_STT + q, q, hist, mow, sym=True, zakupy=zak)
     except Exception as e:  # noqa: BLE001
         return web.json_response({"blad": repr(e)[:300]}, status=500)
     return web.json_response({"q": q, "zapowiedzi": zap, "odpowiedz": odp, "akcje_symulowane": request.app["lekki"].sym_akcje,
+                              "zakupy": {k: v for k, v in (zak or {}).items() if k != "kontekst"},
                               "czas_s": round(time.monotonic() - t0, 2)})
 
 

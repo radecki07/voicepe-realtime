@@ -1,4 +1,5 @@
 """Lekki Krzeslaw (0.1.24, 2026-12-20, Narcyzowa 87) - router + specjalisci wg grup kuli.
+0.1.46: tryb zakupow (rozmowa prowadzona przez Krzeslawa, lista_dodaj/usun, dlugie okno mikrofonu).
 
 Router (Haiku, krotka persona + DANE) nie widzi encji - pyta specjalistow narzedziami grupa_<id>.
 Specjalista dostaje tylko encje i skrypty swojej grupy (krzeslaw_grupy.json + kula_grupy.json),
@@ -25,6 +26,21 @@ PLIK_GRUPY = "/homeassistant/scripts_python/krzeslaw_grupy.json"
 PLIK_KULA = "/homeassistant/scripts_python/kula_grupy.json"
 PLIK_PERSONA = "/homeassistant/prompts/krzeslaw_lekki.txt"
 PLIK_BRAKI = "/share/krzeslaw_lekki_braki.log"
+PLIK_ZAKUPY = "/homeassistant/prompts/krzeslaw_zakupy.txt"  # 0.1.46: instrukcja trybu zakupow (edytowalna bez wdrozenia)
+LISTA_ZAKUPOW = "todo.lista_zakupow"
+ZAKUPY_TTL_S = 900  # tryb zakupow wygasa po 15 min bez tury
+ZAKUPY_KONTEKST_S = 300  # sciaga (historia, zapasy, koszyki) odswiezana co 5 min
+# 0.1.46: wejscie w tryb zakupow - deterministycznie po slowach (bez LLM), router ma tez narzedzie tryb_zakupow
+WEJSCIE_ZAKUPY = re.compile(r"\b(idziemy|idzmy|pojdziemy|jedziemy|jade|ide|robimy|zrobmy|zrobimy|zaczynamy|zacznijmy|"
+                            r"ogarnijmy|przygotujmy|ulozmy|planujemy|zaplanujmy)\b.{0,25}\b(na zakupy|zakupy|liste zakupow)"
+                            r"|tryb zakup")
+ZAKUPY_DOMYSLNE = (
+    "TRYB ZAKUPÓW. Prowadzisz z domownikiem rozmowę o liście zakupów do domu. Ty prowadzisz: na początek jednym-dwoma "
+    "zdaniami mówisz, co już jest na liście i co według danych się kończy, i proponujesz pierwszą rzecz. Potem po "
+    "jednej-dwóch propozycjach naraz, krótkie pytania. Potwierdzoną rzecz od razu dopisujesz narzędziem lista_dodaj. "
+    "Gdy ktoś idzie sprawdzić do lodówki albo szafki - mówisz krótko, że czekasz, i nie poganiasz. Na koniec krótko "
+    "podsumowujesz i wołasz zakupy_koniec."
+)
 HIST_MAX = 12
 ODCZYT = re.compile(r"(stan|prognoza|historia|zdarzenia|plan_dnia|dobry_moment|trasa|szukaj)")
 DNI = ["poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"]
@@ -269,8 +285,12 @@ class Lekki:
         return (f"DANE: {DNI[teraz.weekday()]} {teraz:%d.%m.%Y}, godzina {teraz:%H:%M}. Tryb domu: {tryb}. "
                 f"W domu: {', '.join(kto) or 'nikt z domowników (wg czujników)'}.")
 
-    def narzedzia_routera(self) -> list[dict]:
+    def narzedzia_routera(self, zakupy: bool = False) -> list[dict]:
         t = []
+        if zakupy:  # 0.1.46
+            t.append({"name": "tryb_zakupow", "description": "Włącza tryb rozmowy zakupowej: domownik chce zrobić listę "
+                      "zakupów do domu, iść albo jechać na zakupy, zastanowić się, co kupić. Nie do pojedynczego 'dopisz X'.",
+                      "input_schema": {"type": "object", "properties": {}}})
         for gid, g in self.grupy.items():
             t.append({"name": f"grupa_{gid}", "description": f"Specjalista '{g['nazwa']}': {g['opis']}.",
                       "input_schema": {"type": "object", "properties": {"prosba": {"type": "string", "description":
@@ -405,6 +425,138 @@ class Lekki:
         except Exception:  # noqa: BLE001
             pass
 
+    # --- tryb zakupow (0.1.46) ---
+    def _zakupy_start(self, zakupy: dict, skad: str):
+        zakupy.update(aktywny=True, zmiana=True, ts=time.time(), dodane=[], usuniete=[])
+        zakupy.pop("kontekst", None)
+        log.info("lekki: tryb zakupow WLACZONY (%s)", skad)
+
+    async def _zakupy_kontekst(self, zakupy: dict) -> dict:
+        k = zakupy.get("kontekst")
+        if k and time.monotonic() - zakupy.get("kontekst_ts", 0) < ZAKUPY_KONTEKST_S:
+            return k
+        try:
+            w = await self.app["ha"].komenda({"type": "call_service", "domain": "script", "service": "zakupy_kontekst_glosowy",
+                                              "service_data": {}, "return_response": True}, timeout=30)
+            k = w.get("response") or {}
+        except Exception as e:  # noqa: BLE001
+            log.warning("lekki: kontekst zakupow: %r", e)
+            k = {"blad": f"kontekst niedostepny: {e}"[:200]}
+        zakupy["kontekst"], zakupy["kontekst_ts"] = k, time.monotonic()
+        return k
+
+    async def _lista(self) -> list[str]:
+        try:
+            w = await self.app["ha"].komenda({"type": "call_service", "domain": "todo", "service": "get_items",
+                                              "service_data": {"status": ["needs_action"]},
+                                              "target": {"entity_id": LISTA_ZAKUPOW}, "return_response": True}, timeout=15)
+            its = ((w.get("response") or {}).get(LISTA_ZAKUPOW) or {}).get("items") or []
+            return [i.get("summary", "") + (f" ({i['description']})" if i.get("description") else "") for i in its]
+        except Exception as e:  # noqa: BLE001
+            log.warning("lekki: lista zakupow: %r", e)
+            return []
+
+    def _narzedzia_zakupow(self) -> list[dict]:
+        poz = {"type": "array", "items": {"type": "object", "properties": {
+            "nazwa": {"type": "string", "description": "Krótka nazwa jak na liście, np. 'mleko', 'jajka', 'kawa ziarnista'."},
+            "ilosc": {"type": "string", "description": "Ilość, gdy padła, np. '2', '2 litry', '10 sztuk'."}},
+            "required": ["nazwa"]}}
+        return [
+            {"name": "lista_dodaj", "description": "Dopisuje potwierdzone rzeczy do listy zakupów (od razu, po każdym 'tak').",
+             "input_schema": {"type": "object", "properties": {"pozycje": poz}, "required": ["pozycje"]}},
+            {"name": "lista_usun", "description": "Usuwa rzecz z listy zakupów, gdy domownik się rozmyśli.",
+             "input_schema": {"type": "object", "properties": {"nazwa": {"type": "string"}}, "required": ["nazwa"]}},
+            {"name": "zakupy_koniec", "description": "Kończy tryb zakupów (po podsumowaniu) - mikrofon się zamknie.",
+             "input_schema": {"type": "object", "properties": {}}},
+        ]
+
+    async def _zakupy_narzedzie(self, b: dict, zakupy: dict, lista: list[str], sym: bool) -> str:
+        ha, wej, nazwa = self.app["ha"], b.get("input") or {}, b["name"]
+        if nazwa == "zakupy_koniec":
+            zakupy.update(aktywny=False, zmiana=True, zamknij=True)
+            log.info("lekki: tryb zakupow ZAKONCZONY (dopisane: %s)", zakupy.get("dodane"))
+            return "OK - tryb zakupów zakończony."
+        if nazwa == "lista_dodaj":
+            jest = {_bez_ogonkow(x.split(" (", 1)[0]).strip() for x in lista}
+            dop, bylo = [], []
+            for p in wej.get("pozycje") or []:
+                n = str(p.get("nazwa", "")).strip()[:120]
+                if not n:
+                    continue
+                if _bez_ogonkow(n) in jest:
+                    bylo.append(n)
+                    continue
+                dane = {"item": n}
+                if str(p.get("ilosc", "")).strip():
+                    dane["description"] = f"ilość: {str(p['ilosc']).strip()[:40]}"
+                if sym:
+                    self.sym_akcje.append(f"todo.add_item {json.dumps(dane, ensure_ascii=False)}")
+                else:
+                    if getattr(self, "_brama", None):
+                        await self._brama()
+                    await ha.komenda({"type": "call_service", "domain": "todo", "service": "add_item", "service_data": dane,
+                                      "target": {"entity_id": LISTA_ZAKUPOW}}, timeout=15)
+                jest.add(_bez_ogonkow(n))
+                lista.append(n)
+                dop.append(n + (f" ({dane['description']})" if "description" in dane else ""))
+            zakupy.setdefault("dodane", []).extend(dop)
+            return f"OK dopisane: {', '.join(dop) or '-'}" + (f"; już było na liście: {', '.join(bylo)}" if bylo else "")
+        if nazwa == "lista_usun":
+            cel = _bez_ogonkow(str(wej.get("nazwa", "")))
+            traf = next((x.split(" (", 1)[0] for x in lista if cel and cel in _bez_ogonkow(x)), None)
+            if not traf:
+                return "BRAK: nie ma tego na liście."
+            if sym:
+                self.sym_akcje.append(f"todo.remove_item {traf}")
+            else:
+                await ha.komenda({"type": "call_service", "domain": "todo", "service": "remove_item",
+                                  "service_data": {"item": traf}, "target": {"entity_id": LISTA_ZAKUPOW}}, timeout=15)
+            lista[:] = [x for x in lista if not x.startswith(traf)]
+            zakupy.setdefault("usuniete", []).append(traf)
+            return f"OK usunięte: {traf}"
+        return "BRAK: nieznane narzędzie."
+
+    async def tura_zakupy(self, tekst, wypowiedz, hist, st, persona, sym, strumien, zakupy, t0) -> str:
+        zakupy["ts"] = time.time()
+        if sym:
+            self.sym_akcje = []
+        kont, lista = await asyncio.gather(self._zakupy_kontekst(zakupy), self._lista())
+        instr = (_wczytaj(PLIK_ZAKUPY, "") if os.path.exists(PLIK_ZAKUPY) else "") or ZAKUPY_DOMYSLNE
+        stan = (f"LISTA ZAKUPÓW TERAZ: {'; '.join(lista) or '(pusta)'}\n"
+                f"DOPISANE W TEJ ROZMOWIE: {'; '.join(zakupy.get('dodane') or []) or '(nic)'}\n"
+                f"ŚCIĄGA (zapasy, historia, koszyki): {json.dumps(kont, ensure_ascii=False)[:3500]}")
+        system = [{"type": "text", "text": persona + "\n\n" + instr, "cache_control": {"type": "ephemeral"}},
+                  {"type": "text", "text": self.dane(st) + "\n" + stan}]
+        msgs = hist[-HIST_MAX:] + [{"role": "user", "content": tekst}]
+        narz = self._narzedzia_zakupow() + self.narzedzia_routera()
+        mowa, uzyte = "", []
+        for _ in range(4):
+            d = await self._api_s(system, msgs, narz, 700, Filtr(strumien) if strumien else None)
+            mowa += "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text")
+            uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
+            if not uzycia:
+                break
+            msgs.append({"role": "assistant", "content": d["content"]})
+            wyniki = []
+            for b in uzycia:
+                uzyte.append(b["name"])
+                try:
+                    if b["name"].startswith("grupa_"):
+                        w = await self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""),
+                                                   wypowiedz, st, sym)
+                    else:
+                        w = await self._zakupy_narzedzie(b, zakupy, lista, sym)
+                except Exception as e:  # noqa: BLE001
+                    w = f"BLAD: {e}"[:300]
+                wyniki.append({"type": "tool_result", "tool_use_id": b["id"], "content": w})
+            msgs.append({"role": "user", "content": wyniki})
+        mowa = mowa.strip()
+        hist.append({"role": "user", "content": wypowiedz})
+        hist.append({"role": "assistant", "content": mowa or "[cisza]"})
+        del hist[:-HIST_MAX]
+        log.info("lekki: tura ZAKUPY %.2f s, narzedzia %s", time.monotonic() - t0, uzyte or "-")
+        return mowa
+
     # --- tura routera ---
     def zapowiedz(self, gids: list[str]) -> str:
         """Debug: krotkie, neutralne zdanie, ktorych specjalistow router uruchamia."""
@@ -419,14 +571,26 @@ class Lekki:
         traf = {gid for gid, g in (self.cfg.get("grupy") or {}).items() if gid in self.grupy and any(x in w for x in g.get("slowa", []))}
         return traf.pop() if len(traf) == 1 else None
 
-    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False, strumien=None, brama=None) -> str:
-        """tekst = wypowiedz z prefiksami kanalu; wypowiedz = surowe slowa uzytkownika (do bramek 'wprost')."""
+    async def tura(self, tekst: str, wypowiedz: str, hist: list, mow=None, sym=False, strumien=None, brama=None,
+                   zakupy: dict | None = None) -> str:
+        """tekst = wypowiedz z prefiksami kanalu; wypowiedz = surowe slowa uzytkownika (do bramek 'wprost').
+        zakupy = stan trybu zakupow sesji (0.1.46): aktywny, ts, kontekst; tura ustawia 'zmiana' (okno mikrofonu)
+        i 'zamknij' (koniec trybu - zamknac mikrofon po odpowiedzi)."""
         if not self.klucz:
             return "Nie mam klucza do swojego mózgu, więc nic nie powiem z sensem."
         t0 = time.monotonic()
         await self.mapa()
         st = await self.stany()
         persona = (_wczytaj(PLIK_PERSONA, "") if os.path.exists(PLIK_PERSONA) else "") or PERSONA_DOMYSLNA
+        if zakupy is not None:
+            if zakupy.get("aktywny") and time.time() - zakupy.get("ts", 0) > ZAKUPY_TTL_S:
+                log.info("lekki: tryb zakupow wygasl (%.0f min bez tury)", (time.time() - zakupy.get("ts", 0)) / 60)
+                zakupy.update(aktywny=False, zmiana=True)
+            if not zakupy.get("aktywny") and WEJSCIE_ZAKUPY.search(_bez_ogonkow(wypowiedz)):
+                self._zakupy_start(zakupy, "slowa")
+            if zakupy.get("aktywny"):
+                self._brama = brama
+                return await self.tura_zakupy(tekst, wypowiedz, hist, st, persona, sym, strumien, zakupy, t0)
         system = [{"type": "text", "text": persona, "cache_control": {"type": "ephemeral"}},
                   {"type": "text", "text": self.dane(st)}]
         msgs = hist[-HIST_MAX:] + [{"role": "user", "content": tekst}]
@@ -449,10 +613,14 @@ class Lekki:
                 log.info("lekki: skrot %s -> BRAK, pytam router", gid)
                 gid, mowa = None, ""
         for runda in range(0 if gid else 3):
-            d = await self._api_s(system, msgs, self.narzedzia_routera(), 700, Filtr(strumien) if strumien else None)
+            d = await self._api_s(system, msgs, self.narzedzia_routera(zakupy is not None), 700,
+                                  Filtr(strumien) if strumien else None)
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
+            if zakupy is not None and any(b["name"] == "tryb_zakupow" for b in uzycia):  # 0.1.46
+                self._zakupy_start(zakupy, "router")
+                return await self.tura_zakupy(tekst, wypowiedz, hist, st, persona, sym, strumien, zakupy, t0)
             msgs.append({"role": "assistant", "content": d["content"]})
             z = self.zapowiedz([b["name"].removeprefix("grupa_") for b in uzycia]) if mow else ""
             if z and z != ostatnia_z:
