@@ -154,6 +154,11 @@ ODCISK_SWOJ = float(O.get("odcisk_swoj", 0.35))  # po mowie: od tylu to wywoluja
 POTAK = set("tak okej ok dobrze dobra jasne no mhm aha super pewnie".split())  # samo potakniecie
 ODP_KROTKIE = set("tak nie okej ok dobrze dobra jasne pewnie oba obie obydwa obydwie żadne żaden koniec".split())
 ODP_OGON_S = 1.2  # krotka odpowiedz liczy sie od ostatnich 1,2 s pytania Krzeslawa
+# 0.1.52 (22.12): przerwana odpowiedz - Krzeslaw wie, co wybrzmialo, a co nie (wczesniej historia miala calosc)
+PRZERWANIE_TTL_S = float(O.get("przerwanie_ttl_s", 120))  # jak dlugo niewypowiedziana reszta jest przypominana
+PRZERWANIE_TUR = 2  # w ilu kolejnych turach
+ZNAKI_NA_S = 15.0  # tempo mowy, gdy nie ma jeszcze zdania skonczonego w tej odpowiedzi
+OGON_S = 0.7  # tyle przed koncem zdania przerwanie liczy sie jako "powiedzial do konca"
 
 
 def wyglada_na_koniec(tekst: str) -> bool:
@@ -383,7 +388,17 @@ class Mowca:
     def __init__(self, u):
         self.u, self.bufor, self.cos, self.t1 = u, "", False, time.monotonic()
         self.q: asyncio.Queue = asyncio.Queue()
+        # 0.1.52: plan = wszystkie zdania tej odpowiedzi (po oczyszczeniu), poszlo = ile trafilo juz do syntezy,
+        # zamkniety = model skonczyl pisac; z tego przy przerwaniu wiadomo, co nie wybrzmialo
+        self.plan: list[str] = []
+        self.poszlo = 0
+        self.zamkniety = False
         self.task = asyncio.create_task(self._praca())
+
+    def _wstaw(self, z: str):
+        if oczysc(z).strip():
+            self.plan.append(oczysc(z).strip())
+        self.q.put_nowait(z)
 
     def dodaj(self, delta: str):
         self.bufor += delta
@@ -391,16 +406,17 @@ class Mowca:
             k = next((m.end() for m in self.ZDANIE.finditer(self.bufor) if m.end() >= 12), None)
             if k is None:
                 return
-            self.q.put_nowait(self.bufor[:k])
+            self._wstaw(self.bufor[:k])
             self.bufor = self.bufor[k:].lstrip()
 
     async def zdanie(self, z: str):
-        self.q.put_nowait(z)
+        self._wstaw(z)
 
     async def koniec(self):
         if self.bufor.strip():
-            self.q.put_nowait(self.bufor)
+            self._wstaw(self.bufor)
         self.bufor = ""
+        self.zamkniety = True
         self.q.put_nowait(None)
         await self.task
 
@@ -421,6 +437,7 @@ class Mowca:
                 self.cos = True
                 self.u.krz_tekst = ""
             self.u.krz_tekst = f"{self.u.krz_tekst} {t}".strip()[-600:]
+            self.poszlo += 1  # 0.1.52: od tej chwili zdanie jest w dzienniku mowy (synteza wpisuje je od razu)
             try:
                 await self.u.synteza(t, self.t1)
             except Exception as e:  # noqa: BLE001
@@ -469,6 +486,13 @@ class Urzadzenie:
         self.kolejka_ts = 0.0  # 0.1.50: kiedy doszlo ostatnie dopowiedzenie
         self.seg_sim = None  # 0.1.50: podobienstwo ostatniego segmentu do wzorca wywolujacego (None = brak pomiaru)
         self.wtracenie_ts = 0.0  # 0.1.50: ostatnie wejscie w slowo (to, co po nim, mowi czlowiek)
+        # 0.1.52: przerwana odpowiedz
+        self.mowa_log: list[list] = []  # zdania biezacej odpowiedzi: [tekst, gra_od | None, gra_do | None]
+        self.mowca = None  # Mowca biezacej odpowiedzi (plan zdan)
+        self.hist_znak = None  # ostatni wpis historii sprzed biezacej tury
+        self.tura_uz = ""  # slowa uzytkownika biezacej tury
+        self.przerwane = None  # {"pow", "reszta", "niepelna", "ts", "razy", "uz"} - do adnotacji kolejnych tur
+        self.nota_w_turze = False
         self.odp_dzwiek_ts = None  # 0.1.50: pierwszy dzwiek biezacej odpowiedzi
         self.odp_gotowa = False  # 0.1.50: agent skonczyl - cala odpowiedz jest juz w kolejce do glosnika
         self.ost_uz = ""  # 0.1.50: wypowiedz, na ktora teraz odpowiadamy
@@ -1072,9 +1096,113 @@ class Urzadzenie:
             return
         self.koniec_segmentu(tekst, "bez ciszy")
 
+    def _stan_mowy(self, teraz: float) -> tuple[str, str, bool]:
+        """0.1.52: (co wybrzmialo, co nie, czy model jeszcze pisal) dla biezacej odpowiedzi w chwili `teraz`."""
+        gotowe = [(len(t), do - od) for t, od, do in self.mowa_log if od is not None and do is not None and do > od]
+        czas = sum(d for _, d in gotowe)
+        tempo = sum(n for n, _ in gotowe) / czas if czas >= 1.0 else ZNAKI_NA_S
+        pow_, reszta = [], []
+        for t, od, do in self.mowa_log:
+            if od is None or od >= teraz:
+                reszta.append(t)  # synteza jeszcze nie dala dzwieku albo dzwiek czeka w kolejce
+            elif do is not None and do - teraz <= OGON_S:
+                pow_.append(t)
+            else:
+                n = int((teraz - od) * tempo)
+                if len(t) - n <= 10:
+                    pow_.append(t)  # zostala koncowka slowa - liczymy jako powiedziane
+                    continue
+                k = t.rfind(" ", 0, max(n, 0) + 1)
+                if k > 0:
+                    pow_.append(t[:k].rstrip(" ,;:-"))
+                    reszta.append(t[k:].strip())
+                else:
+                    reszta.append(t)
+        m = self.mowca
+        niepelna = False
+        if m is not None:
+            reszta += m.plan[m.poszlo:]
+            if m.bufor.strip():
+                reszta.append(oczysc(m.bufor).strip())
+            niepelna = not m.zamkniety
+        return " ".join(pow_).strip(), " ".join(x for x in reszta if x).strip(), niepelna
+
+    def _notuj_przerwanie(self, porzucona: bool = False):
+        try:  # dopisek do przerwania mowy nie moze go nigdy zablokowac
+            self._notuj_przerwanie_(porzucona)
+        except Exception as e:  # noqa: BLE001
+            log.exception("%s: notowanie przerwania: %r", self.nazwa, e)
+            self.mowa_log, self.mowca = [], None
+
+    def _notuj_przerwanie_(self, porzucona: bool = False):
+        """0.1.52: wolane tuz po anulowaniu odpowiedzi. Zapisuje, co wybrzmialo, i poprawia historie rozmowy
+        (lekki dopisuje do niej cala odpowiedz, gdy model skonczy pisac - zwykle dlugo przed koncem mowienia)."""
+        h = self.lekki_hist
+        swoj = (len(h) >= 2 and h[-1] is not self.hist_znak and h[-1].get("role") == "assistant"
+                and h[-2].get("role") == "user")
+        log_, self.mowa_log = self.mowa_log, []
+        m, self.mowca = self.mowca, None
+        try:
+            if porzucona:
+                # odpowiedz wyrzucona przed pierwszym dzwiekiem, pytanie wroci sklejone z dopowiedzeniem
+                if swoj:
+                    del h[-2:]
+                    log.info("%s: porzucona odpowiedz usunieta z historii", self.nazwa)
+                if self.nota_w_turze and self.przerwane:
+                    self.przerwane["razy"] = max(0, self.przerwane["razy"] - 1)
+                return
+            self.mowa_log, self.mowca = log_, m
+            teraz = time.monotonic()
+            zaczal = any(od is not None and od < teraz for _, od, _ in log_)
+            pow_, reszta, niepelna = self._stan_mowy(teraz)
+            self.mowa_log, self.mowca = [], None
+            if not zaczal:
+                if swoj:  # odpowiedz gotowa, ale nie padlo ani slowo (np. nowe wybudzenie w trakcie czekania)
+                    h[-1] = {"role": "assistant", "content": "…"}
+                    log.info("%s: odpowiedz przerwana przed pierwszym slowem - historia poprawiona", self.nazwa)
+                return
+            if not reszta and not niepelna:
+                return  # zdazyl powiedziec wszystko
+            self.przerwane = {"pow": pow_, "reszta": reszta, "niepelna": niepelna, "ts": teraz, "razy": 0,
+                              "uz": self.tura_uz}
+            tresc = (pow_ + "…") if pow_ else "…"
+            if swoj:
+                h[-1] = {"role": "assistant", "content": tresc}
+            elif self.tura_uz:
+                h.append({"role": "user", "content": self.tura_uz})
+                h.append({"role": "assistant", "content": tresc})
+            log.info("%s: przerwano po «%s» - nie wybrzmialo%s: «%s»", self.nazwa, pow_[-80:],
+                     " (model jeszcze pisal)" if niepelna else "", reszta[:120])
+        finally:
+            self.hist_znak = h[-1] if h else None  # drugie wywolanie dla tej samej tury niczego nie ruszy
+
+    def _nota_przerwania(self) -> str:
+        """0.1.52: adnotacja do kolejnych tur po przerwaniu (najwyzej PRZERWANIE_TUR razy, do PRZERWANIE_TTL_S)."""
+        p = self.przerwane
+        if not p:
+            return ""
+        if time.monotonic() - p["ts"] > PRZERWANIE_TTL_S or p["razy"] >= PRZERWANIE_TUR:
+            self.przerwane = None
+            return ""
+        p["razy"] += 1
+        reszta = p["reszta"][:500]
+        if p["razy"] == 1:
+            return ("(Przerwałem ci w pół wypowiedzi. "
+                    + (f"Zdążyłeś powiedzieć mniej więcej: «{p['pow'][-300:]}». " if p["pow"] else "Nie zdążyłeś nic powiedzieć. ")
+                    + (f"Nie wybrzmiało: «{reszta}». " if reszta else "")
+                    + ("Dalszego ciągu jeszcze nie ułożyłeś. " if p["niepelna"] else "")
+                    + "Najpierw odpowiedz na to, co mówię teraz. Do niewypowiedzianej części wróć tylko wtedy, gdy o to "
+                    "proszę albo gdy nadal jest potrzebna i moje słowa jej nie zastępują - krótko, bez powtarzania tego, "
+                    "co już padło. Samego przerwania nie komentuj.) ")
+        if not reszta:
+            return ""
+        return (f"(Wcześniej przerwałem ci i nie wybrzmiało: «{reszta}». Jeśli od tamtej pory już to powiedziałeś "
+                "albo temat się zmienił, pomiń to.) ")
+
     async def _przerwij_mowe(self):
         if self.odp_task and not self.odp_task.done():
             self.odp_task.cancel()
+            self._notuj_przerwanie()  # 0.1.52
         self.odp_task = None
         self.mowi = False
         self.gra_do = 0.0
@@ -1149,6 +1277,7 @@ class Urzadzenie:
                 log.info("%s: dopowiadasz - porzucam szykowana odpowiedz: %s", self.nazwa, self.w_toku[:80])
                 poprz, self.w_toku = self.w_toku, ""
                 self.odp_task.cancel()
+                self._notuj_przerwanie(porzucona=True)  # 0.1.52: gotowa, niewypowiedziana odpowiedz znika z historii
                 self.odp_task = None
                 self.zebrane = f"{poprz} {self.zebrane}".strip()
             return  # agent mysli - dopowiedzenie zbiera sie w segmentach i trafi do kolejki
@@ -1228,6 +1357,7 @@ class Urzadzenie:
             # 0.1.44: "koniec" / "to wszystko" zamyka mikrofon od razu, bez czekania na koniec okna rozmowy
             await self.brama()  # gdyby jednak mowil dalej, tura zostanie porzucona jak kazda inna
             log.info("%s: koniec rozmowy na zyczenie (%s) - zamykam mikrofon", self.nazwa, tekst[:40])
+            self.przerwane = None  # 0.1.52: rozmowa zamknieta - do przerwanego watku nie wracamy
             await self.faza_("idle", followup=False)
             asyncio.create_task(self.dzwiek_zamkniecia())
             return
@@ -1235,6 +1365,18 @@ class Urzadzenie:
         uz = tekst  # surowe slowa uzytkownika (bramki 'wprost' lekkiego Krzeslawa)
         if zalegle:  # 0.1.50: powiedziane, zanim Krzeslaw sie odezwal - nie jest odpowiedzia na jego ostatnie pytanie
             tekst = UWAGA_ZALEGLE + tekst
+        try:
+            nota = self._nota_przerwania()  # 0.1.52
+        except Exception as e:  # noqa: BLE001
+            log.exception("%s: nota przerwania: %r", self.nazwa, e)
+            nota, self.przerwane = "", None
+        self.nota_w_turze = bool(nota)
+        self.zakupy.pop("uwaga", None)
+        if nota:
+            if self.zakupy.get("aktywny"):
+                self.zakupy["uwaga"] = nota  # tryb zakupow sklada tekst sam
+            else:
+                tekst = nota + tekst
         if not pierwsza:
             tekst = PREFIKS_DALEJ + tekst
         try:
@@ -1242,6 +1384,11 @@ class Urzadzenie:
             if time.monotonic() - self.conv_ts > CONV_TTL_S:
                 self.conv_id = None
                 self.lekki_hist = []
+                if self.przerwane and not nota:
+                    self.przerwane = None  # nowa rozmowa po dlugiej przerwie
+            # 0.1.52: znaczniki tury - po nich przerwanie rozpozna wpis tej tury w historii
+            self.mowa_log, self.mowca, self.tura_uz = [], None, uz
+            self.hist_znak = self.lekki_hist[-1] if self.lekki_hist else None
             ponowne = 0
             while True:
                 wynik = await self.agent(PREFIKS_STT + tekst, uz)
@@ -1327,6 +1474,7 @@ class Urzadzenie:
         if tryb_agenta() == "nowy" and "lekki" in self.app:
             # 0.1.31: odpowiedz mowiona w trakcie myslenia (zdanie po zdaniu), zapowiedzi w tej samej kolejce
             mowca = Mowca(self)
+            self.mowca = mowca  # 0.1.52
             try:
                 mowa = await self.app["lekki"].tura(tekst, uz, self.lekki_hist,
                                                     mowca.zdanie if zapowiedzi_wl() else None, strumien=mowca.dodaj,
@@ -1370,6 +1518,8 @@ class Urzadzenie:
         pierwszy = True
         db = wzmocnienie_db()
         reszta = b""
+        wpis = [tekst, None, None]  # 0.1.52
+        self.mowa_log.append(wpis)
         async with self.app["http"].post(url, json=body, headers={"xi-api-key": EL_KEY}) as r:
             if r.status != 200:
                 raise RuntimeError(f"TTS {r.status}: {(await r.text())[:200]}")
@@ -1383,11 +1533,14 @@ class Urzadzenie:
                     pierwszy = False
                     if self.odp_dzwiek_ts is None:
                         self.odp_dzwiek_ts = time.monotonic()  # 0.1.50
+                    wpis[1] = max(self.gra_do, time.monotonic())  # 0.1.52: kiedy to zdanie zacznie grac
                     self.mowi = True
                     self.przycisz_do, self.g_akt = 0.0, 1.0
                     await self.faza_("replying")
                     log.info("%s: pierwszy dzwiek po %.2f s od agenta", self.nazwa, time.monotonic() - t1)
                 await self.audio(wzmocnij(dane[:n], db))
+        if wpis[1] is not None:
+            wpis[2] = self.gra_do  # 0.1.52: kiedy skonczy grac
         log.info("%s: mowie do +%.1f s: %s", self.nazwa, max(0.0, self.gra_do - time.monotonic()), tekst)
 
     async def klip_wybudzenia(self):
@@ -1415,9 +1568,10 @@ class Urzadzenie:
             self.segment = self.zebrane = self.kolejka = ""
             self.segment_ts = 0.0
             self.po_klipie = False
-        self.gra_do = 0.0
         if self.odp_task and not self.odp_task.done():
             self.odp_task.cancel()
+            self._notuj_przerwanie()  # 0.1.52 (przed wyzerowaniem gra_do)
+        self.gra_do = 0.0
         if seq is not None:
             await self.tekst({"type": "interrupt_ack", "seq": seq})
 

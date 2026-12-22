@@ -675,6 +675,7 @@ class Lekki:
         if sym:
             self.sym_akcje = []
         zalegle = UWAGA_ZALEGLE in tekst  # 0.1.50
+        uwaga = zakupy.pop("uwaga", "")  # 0.1.52: adnotacja o przerwanej odpowiedzi (server.py)
         koniec = _koniec_zakupow(wypowiedz)
         if koniec == "sam":  # 0.1.50: sama formula konca - bez modelu, od razu
             zakupy.update(aktywny=False, zmiana=True, zamknij=True)
@@ -691,7 +692,7 @@ class Lekki:
             return mowa
         # 0.1.49: bez prefiksu ciaglej rozmowy (jego reguly [cisza] zbijaly model: "nie, nie", "slyszales?" -> [cisza])
         tekst = ("(Tekst z rozpoznawania mowy - bywa przekrecony; rozumiesz go po brzmieniu, bez komentowania.) "
-                 + (UWAGA_ZALEGLE if zalegle else "") + wypowiedz)
+                 + uwaga + (UWAGA_ZALEGLE if zalegle else "") + wypowiedz)
         if koniec:
             tekst += " (Domownik na końcu mówi, że to wszystko: dopisz, co jeszcze wymienił, i zawołaj zakupy_koniec.)"
         if not zakupy.get("otwarte"):  # pierwsza tura trybu
