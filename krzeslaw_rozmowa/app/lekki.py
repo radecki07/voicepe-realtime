@@ -67,6 +67,22 @@ def _komenda(wypowiedz: str) -> bool:
     return bool(KOMENDA.search(w)) and not PYTANIE.match(w)
 
 
+def _do_glosnika(surowy: str) -> tuple[str, bool]:
+    """0.1.54: z odpowiedzi specjalisty-mowcy tylko to, co ma wybrzmiec (tresc <mow>...</mow>), i czy to BRAK.
+    Model lubi myslec na glos ("Stan jest w encjach, wiec odpowiem od razu...") - to nie moze isc do glosnika.
+    Bez znacznika: przy BRAK zdanie po '||', inaczej ostatni akapit."""
+    brak = re.search(r"BRAK:\s*(.*)", surowy, re.S)
+    mow = [x.strip() for x in re.findall(r"<mow>(.*?)(?:</mow>|$)", surowy, re.S) if x.strip()]
+    if mow:
+        return " ".join(mow), bool(brak)
+    if brak:
+        po = brak.group(1).split("||", 1)
+        zd = [a for a in re.split(r"\n\s*\n", po[1]) if a.strip()] if len(po) == 2 else []
+        return (zd[0].strip() if zd else ""), True
+    akapity = [a.strip() for a in re.split(r"\n\s*\n", surowy) if a.strip()]
+    return (akapity[-1] if akapity else ""), False
+
+
 def _potwierdzenie_krotkie(odp: str, wejscia: list[dict]) -> str:
     """Udane polecenie: pierwsze zdanie modelu, o ile ma najwyzej POTW_SLOW slow; inaczej stale potwierdzenie."""
     z = _zdania(odp)
@@ -481,6 +497,9 @@ class Lekki:
                "krótkie zdania. Udane polecenie potwierdzasz jednym, dwoma słowami (\"Włączone.\", \"Zgaszone.\", "
                "\"Otwarte.\"), bez komentarza. Gdy akcja się udała, ale użytkownik musi o czymś wiedzieć (ostrzeżenie, "
                "skutek uboczny, urządzenie nie potwierdziło), zacznij odpowiedź od 'UWAGA:' i powiedz to jednym zdaniem.\n"
+               "FORMAT: to, co ma usłyszeć użytkownik, wpisujesz między <mow> i </mow> - do głośnika idzie wyłącznie ta "
+               "treść, raz, na końcu. Nie opisujesz encji, stanów ani swojego toku myślenia; identyfikatorów encji nie "
+               "wymawiasz. Przy BRAK: linia 'BRAK: ...' stoi poza znacznikiem, a zdanie do użytkownika w <mow>.\n"
                if persona else ".\n")
             + "Encje (id | nazwa | stan):\n" + "\n".join(wiersze or ["(brak)"]) +
             "\nSkrypty:\n" + ("\n".join(skr) or "(brak)") +
@@ -517,26 +536,37 @@ class Lekki:
                 wyniki.append({"type": "tool_result", "tool_use_id": b["id"], "content": w})
             msgs.append({"role": "user", "content": wyniki})
         odp = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip() or "BRAK: brak odpowiedzi."
+        if not persona:  # odpowiedz dla routera - bez zmian
+            log.info("lekki[%s] %.2f s: %r -> %s%s", gid, time.monotonic() - t0, prosba[:80], odp[:140],
+                     f" | akcje: {akcje}" if akcje else "")
+            if not sym and (odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje)):
+                self._brak(gid, wypowiedz, prosba, odp, akcje)
+            self.ostatni_brak = odp.startswith("BRAK")
+            return odp
+        # --- specjalista mowi sam (0.1.54): do glosnika tylko tresc <mow>, reszta to myslenie modelu ---
+        surowy = odp
+        odp, brak = _do_glosnika(surowy)
         uwaga = re.match(r"^\s*((?:\[[^\]]*\]\s*)?)UWAGA:\s*", odp)
         if uwaga:  # model zglasza, ze mimo udanej akcji jest cos do powiedzenia - idzie w calosci
             odp = uwaga.group(1) + odp[uwaga.end():]
-        elif (persona and udane and any(w.get("usluga") for w in wejscia) and not odp.startswith("BRAK")
-              and _komenda(wypowiedz)):
+        elif not brak and udane and any(w.get("usluga") for w in wejscia) and _komenda(wypowiedz):
             krotko = _potwierdzenie_krotkie(odp, wejscia)  # 0.1.53: udane polecenie = samo potwierdzenie
             if krotko != odp:
                 log.info("lekki[%s]: potwierdzenie skrocone: %s -> %s", gid, odp[:120], krotko)
                 odp = krotko
-        if strumien and persona:
-            f = Filtr(strumien, brak_mow)
+        if brak and not odp:
+            odp = "Tego jeszcze nie umiem."
+        log.info("lekki[%s] %.2f s: %r -> %s%s%s", gid, time.monotonic() - t0, prosba[:80], "BRAK | " if brak else "", odp[:140],
+                 f" | akcje: {akcje}" if akcje else "")
+        if odp != surowy:
+            log.info("lekki[%s]: calosc od modelu: %s", gid, surowy[:400].replace("\n", " / "))
+        if not sym and (brak or any("ODMOWA" in a for a in akcje)):
+            self._brak(gid, wypowiedz, prosba, surowy, akcje)
+        self.ostatni_brak = brak
+        if strumien and (brak_mow or not brak):  # przy skrocie BRAK nie idzie do glosnika - pytanie przejmuje router
+            f = Filtr(strumien)
             f(odp)
             f.koniec()
-        log.info("lekki[%s] %.2f s: %r -> %s%s", gid, time.monotonic() - t0, prosba[:80], odp[:140],
-                 f" | akcje: {akcje}" if akcje else "")
-        if not sym and (odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje)):
-            self._brak(gid, wypowiedz, prosba, odp, akcje)
-        self.ostatni_brak = odp.startswith("BRAK")
-        if persona and odp.startswith("BRAK"):
-            odp = odp.split("||", 1)[1].strip() if "||" in odp else "Tego jeszcze nie umiem."
         return odp
 
     def _brak(self, gid, wypowiedz, prosba, odp, akcje):
