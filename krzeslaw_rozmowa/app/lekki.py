@@ -557,7 +557,7 @@ class Lekki:
         uwaga = re.match(r"^\s*((?:\[[^\]]*\]\s*)?)UWAGA:\s*", odp)
         if uwaga:  # model zglasza, ze mimo udanej akcji jest cos do powiedzenia - idzie w calosci
             odp = uwaga.group(1) + odp[uwaga.end():]
-        elif not brak and udane and any(w.get("usluga") for w in wejscia) and _komenda(wypowiedz):
+        elif not brak and udane and any(w.get("usluga") or w.get("skrypt") for w in wejscia) and _komenda(wypowiedz):
             krotko = _potwierdzenie_krotkie(odp, wejscia)  # 0.1.53: udane polecenie = samo potwierdzenie
             if krotko != odp:
                 log.info("lekki[%s]: potwierdzenie skrocone: %s -> %s", gid, odp[:120], krotko)
