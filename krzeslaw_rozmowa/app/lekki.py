@@ -53,7 +53,10 @@ KOMENDA = re.compile(r"\b(wlacz|wylacz|zgas|zapal|zaswiec|otworz|zamkn|uchyl|ust
                      r"graj|zatrzymaj|wstrzymaj|wznow|uruchom|odpal|wystartuj|przerwij|anuluj|odkurz|posprzataj|umyj|dodaj|"
                      r"dopisz|usun|skresl|wykresl|zapisz|sciemnij|przyciemnij|rozjasnij|przycisz|scisz|podglosnij|poglosnij|"
                      r"wycisz|podnies|opusc|zasun|odsun|zaslon|odslon|podlej|zwieksz|zmniejsz|obniz|podkrec|skrec|zablokuj|"
-                     r"odblokuj|uzbroj|rozbroj|aktywuj|dezaktywuj|zrestartuj|zresetuj)")
+                     r"odblokuj|uzbroj|rozbroj|aktywuj|dezaktywuj|zrestartuj|zresetuj|zrob\b|zrobic\b|wyslij|odeslij|wezwij|zaparz|zaplanuj|"
+                     r"odwolaj|przygas|wybudz|uspij|schowaj|wysun|wyczysc|oproznij)")
+WOLACZ = re.compile(r",\s*(Radku|Radosławie|Radziu|Irmino|Irminko|Teo|Teosiu|Teodorze|Leo|Leosiu|Leonardzie|szefie|panie|pani)"
+                    r"(?=\s*[.!?]*\s*$)", re.I)
 POTW_SLOW = 4  # dluzsze potwierdzenie udanego polecenia zastepuje stale, krotkie
 ZAPOWIEDZ_PO_S = 3.0  # przy poleceniu "Sprawdzam ..." pada dopiero, gdy wykonanie trwa dluzej
 
@@ -83,11 +86,16 @@ def _do_glosnika(surowy: str) -> tuple[str, bool]:
     return (akapity[-1] if akapity else ""), False
 
 
+def _samo_zdanie(odp: str) -> str:
+    """Pierwsze zdanie bez znacznika tonu i bez zwrotu do osoby (0.1.55)."""
+    z = _zdania(odp)
+    return WOLACZ.sub("", " ".join(re.sub(r"\[[^\]]*\]", " ", z[0]).split())) if z else ""
+
+
 def _potwierdzenie_krotkie(odp: str, wejscia: list[dict]) -> str:
     """Udane polecenie: pierwsze zdanie modelu, o ile ma najwyzej POTW_SLOW slow; inaczej stale potwierdzenie."""
-    z = _zdania(odp)
-    pierwsze = z[0] if z else ""
-    if 0 < len(re.sub(r"\[[^\]]*\]", " ", pierwsze).split()) <= POTW_SLOW:
+    pierwsze = _samo_zdanie(odp)
+    if 0 < len(pierwsze.split()) <= POTW_SLOW:
         return pierwsze
     u = {str(w.get("usluga") or "") for w in wejscia}
     return {"turn_on": "Włączone.", "turn_off": "Wyłączone."}.get(u.pop() if len(u) == 1 else "", "Zrobione.")
@@ -554,6 +562,9 @@ class Lekki:
             if krotko != odp:
                 log.info("lekki[%s]: potwierdzenie skrocone: %s -> %s", gid, odp[:120], krotko)
                 odp = krotko
+        elif (not brak and not akcje and _komenda(wypowiedz)
+              and re.search(r"\bjuz\b", _bez_ogonkow(_samo_zdanie(odp)))):
+            odp = _samo_zdanie(odp)  # 0.1.55: stan juz taki, jak trzeba - jedno zdanie, bez dopowiedzen
         if brak and not odp:
             odp = "Tego jeszcze nie umiem."
         log.info("lekki[%s] %.2f s: %r -> %s%s%s", gid, time.monotonic() - t0, prosba[:80], "BRAK | " if brak else "", odp[:140],
