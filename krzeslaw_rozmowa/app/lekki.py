@@ -48,6 +48,35 @@ KONIEC_LUZ = set("nie no powiedzialem mowie mowilem ok okej dobra dobrze to juz 
 UWAGA_ZALEGLE = ("(To powiedziałem, zanim usłyszałem twoją ostatnią odpowiedź - odnosi się do wcześniejszej sprawy, "
                  "nie do twojego ostatniego pytania.) ")
 NARZ_LISTY = ("lista_dodaj", "lista_usun", "zakupy_koniec")
+# 0.1.53 (24.12, decyzja Radka): polecenie = samo potwierdzenie, komentarz dopiero przy klopotach
+KOMENDA = re.compile(r"\b(wlacz|wylacz|zgas|zapal|zaswiec|otworz|zamkn|uchyl|ustaw|przestaw|nastaw|zmien|przelacz|pusc|zagraj|"
+                     r"graj|zatrzymaj|wstrzymaj|wznow|uruchom|odpal|wystartuj|przerwij|anuluj|odkurz|posprzataj|umyj|dodaj|"
+                     r"dopisz|usun|skresl|wykresl|zapisz|sciemnij|przyciemnij|rozjasnij|przycisz|scisz|podglosnij|poglosnij|"
+                     r"wycisz|podnies|opusc|zasun|odsun|zaslon|odslon|podlej|zwieksz|zmniejsz|obniz|podkrec|skrec|zablokuj|"
+                     r"odblokuj|uzbroj|rozbroj|aktywuj|dezaktywuj|zrestartuj|zresetuj)")
+POTW_SLOW = 4  # dluzsze potwierdzenie udanego polecenia zastepuje stale, krotkie
+ZAPOWIEDZ_PO_S = 3.0  # przy poleceniu "Sprawdzam ..." pada dopiero, gdy wykonanie trwa dluzej
+
+
+PYTANIE = re.compile(r"^\W*(czy(?! (mozesz|moglbys|mogłbys|dasz rade|da sie|dalo by sie))|co|ile|jak|jaki|jaka|jakie|kiedy|gdzie|kto|"
+                     r"ktory|ktora|ktore|dlaczego|czemu|po co)\b")
+
+
+def _komenda(wypowiedz: str) -> bool:
+    w = _bez_ogonkow(wypowiedz)
+    return bool(KOMENDA.search(w)) and not PYTANIE.match(w)
+
+
+def _potwierdzenie_krotkie(odp: str, wejscia: list[dict]) -> str:
+    """Udane polecenie: pierwsze zdanie modelu, o ile ma najwyzej POTW_SLOW slow; inaczej stale potwierdzenie."""
+    z = _zdania(odp)
+    pierwsze = z[0] if z else ""
+    if 0 < len(re.sub(r"\[[^\]]*\]", " ", pierwsze).split()) <= POTW_SLOW:
+        return pierwsze
+    u = {str(w.get("usluga") or "") for w in wejscia}
+    return {"turn_on": "Włączone.", "turn_off": "Wyłączone."}.get(u.pop() if len(u) == 1 else "", "Zrobione.")
+
+
 
 
 def _koniec_zakupow(wypowiedz: str) -> str:
@@ -449,7 +478,10 @@ class Lekki:
             "[wprost] = tylko gdy użytkownik wyraźnie tego zażądał. Gdy prośby nie da się spełnić tym, co masz, "
             "odpowiedz zaczynając od 'BRAK:' i nazwij konkretnie, czego brakuje (encji, skryptu, uprawnienia)"
             + (", potem '||' i jedno zdanie do użytkownika, że tego nie umiesz. Odpowiedź do użytkownika: najwyżej dwa "
-               "krótkie zdania.\n" if persona else ".\n")
+               "krótkie zdania. Udane polecenie potwierdzasz jednym, dwoma słowami (\"Włączone.\", \"Zgaszone.\", "
+               "\"Otwarte.\"), bez komentarza. Gdy akcja się udała, ale użytkownik musi o czymś wiedzieć (ostrzeżenie, "
+               "skutek uboczny, urządzenie nie potwierdziło), zacznij odpowiedź od 'UWAGA:' i powiedz to jednym zdaniem.\n"
+               if persona else ".\n")
             + "Encje (id | nazwa | stan):\n" + "\n".join(wiersze or ["(brak)"]) +
             "\nSkrypty:\n" + ("\n".join(skr) or "(brak)") +
             f"\nWypowiedź użytkownika (dosłownie): {wypowiedz}"
@@ -461,13 +493,17 @@ class Lekki:
                      "skrypt": {"type": "string"}, "zmienne": {"type": "object"},
                      "encja": {"type": "string"}, "usluga": {"type": "string"}, "dane": {"type": "object"}}}}]
         msgs = (kontekst or []) + [{"role": "user", "content": prosba or wypowiedz or "?"}]
-        akcje = []
+        akcje, wejscia, udane = [], [], True
         for _ in range(4):
-            f = Filtr(strumien, brak_mow) if (strumien and persona) else None
-            d = await self._api_s(system, msgs, narz, 600, f)
+            # 0.1.53: runda bez strumienia - model mimo zakazu pisal przed narzedziem ("Jadalnia to encja
+            # light.swiatlo_jadalnia, oznaczona jako zapis...") i to szlo do glosnika; mowimy dopiero odpowiedz koncowa
+            d = await self._api_s(system, msgs, narz, 600, None)
             uzycia = [b for b in d["content"] if b.get("type") == "tool_use"]
             if not uzycia:
                 break
+            przed = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip()
+            if przed:
+                log.info("lekki[%s]: tekst przed narzedziem pominiety: %s", gid, przed[:120])
             msgs.append({"role": "assistant", "content": d["content"]})
             wyniki = []
             for b in uzycia:
@@ -475,10 +511,25 @@ class Lekki:
                     w = await self._wykonaj(g, gid, b.get("input") or {}, wypowiedz, sym)
                 except Exception as e:  # noqa: BLE001
                     w = f"BLAD: {e}"[:300]
+                udane = udane and w.startswith("OK")
+                wejscia.append(b.get("input") or {})
                 akcje.append(f"{json.dumps(b.get('input'), ensure_ascii=False)[:120]} -> {w[:80]}")
                 wyniki.append({"type": "tool_result", "tool_use_id": b["id"], "content": w})
             msgs.append({"role": "user", "content": wyniki})
         odp = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip() or "BRAK: brak odpowiedzi."
+        uwaga = re.match(r"^\s*((?:\[[^\]]*\]\s*)?)UWAGA:\s*", odp)
+        if uwaga:  # model zglasza, ze mimo udanej akcji jest cos do powiedzenia - idzie w calosci
+            odp = uwaga.group(1) + odp[uwaga.end():]
+        elif (persona and udane and any(w.get("usluga") for w in wejscia) and not odp.startswith("BRAK")
+              and _komenda(wypowiedz)):
+            krotko = _potwierdzenie_krotkie(odp, wejscia)  # 0.1.53: udane polecenie = samo potwierdzenie
+            if krotko != odp:
+                log.info("lekki[%s]: potwierdzenie skrocone: %s -> %s", gid, odp[:120], krotko)
+                odp = krotko
+        if strumien and persona:
+            f = Filtr(strumien, brak_mow)
+            f(odp)
+            f.koniec()
         log.info("lekki[%s] %.2f s: %r -> %s%s", gid, time.monotonic() - t0, prosba[:80], odp[:140],
                  f" | akcje: {akcje}" if akcje else "")
         if not sym and (odp.startswith("BRAK") or any("ODMOWA" in a for a in akcje)):
@@ -821,14 +872,32 @@ class Lekki:
             self.sym_akcje = []
         self._brama = brama  # 0.1.42: akcje zapisu czekaja, az uzytkownik skonczy mowic
         ostatnia_z = ""
+        # 0.1.53: przy poleceniu "Sprawdzam ..." pada dopiero, gdy wykonanie sie przeciaga
+        zwloka = ZAPOWIEDZ_PO_S if _komenda(wypowiedz) else 0.0
+        pozne = []
+
+        async def _zapowiedz(z, prev=None):
+            if prev:
+                await asyncio.gather(prev, return_exceptions=True)
+            if zwloka:
+                await asyncio.sleep(zwloka)
+            await mow(z)
+
+        def _odwolaj_pozne():
+            for t in pozne:
+                t.cancel()  # jeszcze czeka = odpowiedz zdazyla; juz wypowiedziane zadanie jest skonczone
+
         gid = self.skrot(wypowiedz)
         if gid:  # skrot: jeden specjalista od razu, glosem Krzeslawa, z ostatnimi turami jako kontekstem
             if mow:
                 ostatnia_z = self.zapowiedz([gid])
-                zapowiedzi.append(asyncio.create_task(mow(ostatnia_z)))
+                zapowiedzi.append(asyncio.create_task(_zapowiedz(ostatnia_z)))
+                if zwloka:
+                    pozne.append(zapowiedzi[-1])
             uzyte.append(f"skrot_{gid}")
             mowa = await self.specjalista(gid, tekst, wypowiedz, st, sym, persona=persona, kontekst=hist[-4:],
                                           strumien=strumien, brak_mow=False)
+            _odwolaj_pozne()
             if self.ostatni_brak:  # skrot trafil zle albo grupa nie umie - jeszcze raz przez router
                 log.info("lekki: skrot %s -> BRAK, pytam router", gid)
                 gid, mowa = None, ""
@@ -845,16 +914,15 @@ class Lekki:
             z = self.zapowiedz([b["name"].removeprefix("grupa_") for b in uzycia]) if mow else ""
             if z and z != ostatnia_z:
                 ostatnia_z = z
-                async def _po_kolei(z=z, prev=zapowiedzi[-1] if zapowiedzi else None):
-                    if prev:
-                        await asyncio.gather(prev, return_exceptions=True)
-                    await mow(z)
-                zapowiedzi.append(asyncio.create_task(_po_kolei()))  # gra rownolegle ze specjalistami
+                zapowiedzi.append(asyncio.create_task(_zapowiedz(z, zapowiedzi[-1] if zapowiedzi else None)))  # rownolegle
+                if zwloka:
+                    pozne.append(zapowiedzi[-1])
             if len(uzycia) == 1 and runda == 0:  # jeden specjalista w pierwszej rundzie - mowi sam, bez trzeciego wywolania
                 b = uzycia[0]
                 uzyte.append(b["name"])
                 mowa = await self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""),
                                               wypowiedz, st, sym, persona=persona, strumien=strumien)
+                _odwolaj_pozne()
                 break
             wyniki = await asyncio.gather(*[
                 self.specjalista(b["name"].removeprefix("grupa_"), (b.get("input") or {}).get("prosba", ""), wypowiedz, st, sym)
@@ -869,6 +937,7 @@ class Lekki:
                 mowa = ""
         if not mowa and not gid:
             mowa = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip()
+        _odwolaj_pozne()
         if zapowiedzi:
             await asyncio.gather(*zapowiedzi, return_exceptions=True)  # odpowiedz dopiero po zapowiedzi
         hist.append({"role": "user", "content": wypowiedz})
